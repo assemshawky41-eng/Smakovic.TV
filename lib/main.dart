@@ -28,6 +28,104 @@ const Map<String, String> _kStreamHeaders = <String, String>{
   'Connection': 'keep-alive',
 };
 
+
+const String kAppVersion = '1.4.0+11';
+
+/// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
+/// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
+class AppSettings {
+  static final AppSettings instance = AppSettings._();
+  static final ValueNotifier<int> revision = ValueNotifier<int>(0);
+  AppSettings._();
+
+  bool watermarkOn = true;
+  double watermarkOpacity = 0.38;
+  double watermarkScale = 1.0;
+  bool keepScreenOn = true;
+  bool autoReconnect = true;
+  int reconnectAttempts = 5;
+  String streamFormat = 'auto'; // auto | ts | m3u8
+  String defaultQuality = 'auto'; // auto | highest | lowest
+  bool autoUpdateChannels = true;
+  double fontScale = 1.0;
+  int gridDelta = 0; // -1 كروت أكبر، 0 عادي، 1 كروت أصغر
+  bool rtl = true;
+
+  Future<void> load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      watermarkOn = prefs.getBool('set_watermark_on') ?? true;
+      watermarkOpacity =
+          (prefs.getDouble('set_watermark_opacity') ?? 0.38).clamp(0.05, 0.9);
+      watermarkScale =
+          (prefs.getDouble('set_watermark_scale') ?? 1.0).clamp(0.5, 1.8);
+      keepScreenOn = prefs.getBool('set_keep_screen_on') ?? true;
+      autoReconnect = prefs.getBool('set_auto_reconnect') ?? true;
+      reconnectAttempts =
+          (prefs.getInt('set_reconnect_attempts') ?? 5).clamp(0, 10);
+      streamFormat = prefs.getString('set_stream_format') ?? 'auto';
+      defaultQuality = prefs.getString('set_default_quality') ?? 'auto';
+      autoUpdateChannels = prefs.getBool('set_auto_update') ?? true;
+      fontScale = (prefs.getDouble('set_font_scale') ?? 1.0).clamp(0.85, 1.3);
+      gridDelta = (prefs.getInt('set_grid_delta') ?? 0).clamp(-1, 1);
+      rtl = prefs.getBool('set_rtl') ?? true;
+    } catch (_) {}
+  }
+
+  Future<void> save() async {
+    revision.value++;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('set_watermark_on', watermarkOn);
+      await prefs.setDouble('set_watermark_opacity', watermarkOpacity);
+      await prefs.setDouble('set_watermark_scale', watermarkScale);
+      await prefs.setBool('set_keep_screen_on', keepScreenOn);
+      await prefs.setBool('set_auto_reconnect', autoReconnect);
+      await prefs.setInt('set_reconnect_attempts', reconnectAttempts);
+      await prefs.setString('set_stream_format', streamFormat);
+      await prefs.setString('set_default_quality', defaultQuality);
+      await prefs.setBool('set_auto_update', autoUpdateChannels);
+      await prefs.setDouble('set_font_scale', fontScale);
+      await prefs.setInt('set_grid_delta', gridDelta);
+      await prefs.setBool('set_rtl', rtl);
+    } catch (_) {}
+  }
+
+  Future<void> reset() async {
+    watermarkOn = true;
+    watermarkOpacity = 0.38;
+    watermarkScale = 1.0;
+    keepScreenOn = true;
+    autoReconnect = true;
+    reconnectAttempts = 5;
+    streamFormat = 'auto';
+    defaultQuality = 'auto';
+    autoUpdateChannels = true;
+    fontScale = 1.0;
+    gridDelta = 0;
+    rtl = true;
+    await save();
+  }
+}
+
+/// عدد أعمدة الشبكة بعد إعداد حجم الكروت.
+int gridColumns(int base) =>
+    (base + AppSettings.instance.gridDelta).clamp(2, 12);
+
+/// محتوى أي نافذة سفلية: مرفوع فوق شريط تنقل التليفون والكيبورد
+/// دايمًا، عشان الأزرار تحت ما تتقصش.
+Widget sheetSafe(BuildContext context, Widget child) {
+  final mq = MediaQuery.of(context);
+  return SafeArea(
+    top: false,
+    minimum: const EdgeInsets.only(bottom: 18),
+    child: Padding(
+      padding: EdgeInsets.only(bottom: mq.viewInsets.bottom),
+      child: child,
+    ),
+  );
+}
+
 /// علامة مائية خفيفة بلوجو Smakovic TV: فوق البث في ركن المشغل
 /// وفي خلفية الشاشات الرئيسية، من غير ما تغطي أزرار أو تستقبل لمس.
 class _LogoWatermark extends StatelessWidget {
@@ -37,20 +135,33 @@ class _LogoWatermark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: Opacity(
-        opacity: opacity,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(size * 0.22),
-          child: Image.asset(
-            'assets/logo.png',
-            width: size,
-            height: size,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => SizedBox(width: size, height: size),
+    return ValueListenableBuilder<int>(
+      valueListenable: AppSettings.revision,
+      builder: (context, _, __) {
+        final set = AppSettings.instance;
+        if (!set.watermarkOn) return const SizedBox.shrink();
+        final scaled = size * set.watermarkScale;
+        // شفافية المشغل من الإعدادات، وخلفية الشاشات نسبة منها.
+        final effective = opacity >= 0.3
+            ? set.watermarkOpacity
+            : opacity * (set.watermarkOpacity / 0.38);
+        return IgnorePointer(
+          child: Opacity(
+            opacity: effective.clamp(0.0, 0.95),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(scaled * 0.22),
+              child: Image.asset(
+                'assets/logo.png',
+                width: scaled,
+                height: scaled,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) =>
+                    SizedBox(width: scaled, height: scaled),
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -78,8 +189,9 @@ class _WatermarkBackground extends StatelessWidget {
   }
 }
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AppSettings.instance.load();
   // ويندوز: video_player الرسمي مالوش تنفيذ ويندوز، فبنفعّل محرك fvp
   // (FFmpeg) على ويندوز بس عشان HLS/TS/MKV يشتغلوا. أندرويد يفضل
   // على المشغل الرسمي زي ما هو من غير أي تغيير.
@@ -793,9 +905,20 @@ class SmakovicTvApp extends StatelessWidget {
           surface: Color(0xFF16213A),
         ),
       ),
-      builder: (context, child) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: child ?? const SizedBox.shrink(),
+      builder: (context, child) => ValueListenableBuilder<int>(
+        valueListenable: AppSettings.revision,
+        builder: (context, _, __) {
+          final set = AppSettings.instance;
+          final mq = MediaQuery.of(context);
+          return Directionality(
+            textDirection: set.rtl ? TextDirection.rtl : TextDirection.ltr,
+            child: MediaQuery(
+              data: mq.copyWith(
+                  textScaler: TextScaler.linear(set.fontScale)),
+              child: child ?? const SizedBox.shrink(),
+            ),
+          );
+        },
       ),
       home: const HomePage(),
     );
@@ -837,11 +960,17 @@ class _HomePageState extends State<HomePage> {
     _loadCachedChannels();
     // تحديث تلقائي كل ما البرنامج يفتح، وكل ٦ ساعات وهو مفتوح.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _refreshChannels(manual: false);
+      if (mounted && AppSettings.instance.autoUpdateChannels) {
+        _refreshChannels(manual: false);
+      }
     });
     _autoRefreshTimer = Timer.periodic(
       _kAutoRefreshEvery,
-      (_) => _refreshChannels(manual: false),
+      (_) {
+        if (AppSettings.instance.autoUpdateChannels) {
+          _refreshChannels(manual: false);
+        }
+      },
     );
   }
 
@@ -1091,6 +1220,16 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const SettingsPage()),
+    );
+    if (!mounted) return;
+    await _loadFavorites();
+    await _loadUserM3u();
+    if (mounted) setState(() {});
+  }
+
   void _open(Channel ch) {
     if (ch.playable) {
       // قائمة التنقل جوه المشغل: القنوات الشغالة الظاهرة دلوقتي بنفس ترتيبها،
@@ -1141,9 +1280,9 @@ class _HomePageState extends State<HomePage> {
     final channels = _visible;
     final playableCount = _channels.where((c) => c.playable).length;
     final width = MediaQuery.of(context).size.width;
-    final columns = width > 1600
+    final columns = gridColumns(width > 1600
         ? 7
-        : (width > 1300 ? 6 : (width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2))));
+        : (width > 1300 ? 6 : (width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2)))));
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
@@ -1180,6 +1319,11 @@ class _HomePageState extends State<HomePage> {
             tooltip: 'قوائم M3U / M3U8 بتاعتي',
             onPressed: _openMyList,
             icon: const Icon(Icons.folder_open),
+          ),
+          IconButton(
+            tooltip: 'الإعدادات ⚙️',
+            onPressed: _openSettings,
+            icon: const Icon(Icons.settings),
           ),
           IconButton(
             tooltip: 'تحديث القنوات',
@@ -1485,6 +1629,7 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _hideTimer;
   List<HlsVariant> _variants = <HlsVariant>[];
   String _qualityLabel = 'تلقائي (أعلى جودة)';
+  bool _qualityAutoApplied = false;
   double _speed = 1.0;
   DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
@@ -1518,6 +1663,11 @@ class _PlayerPageState extends State<PlayerPage>
       DeviceOrientation.landscapeRight,
       DeviceOrientation.portraitUp,
     ]);
+    _qualityLabel = switch (AppSettings.instance.defaultQuality) {
+      'highest' => 'أعلى جودة دايمًا',
+      'lowest' => 'أقل جودة (نت ضعيف)',
+      _ => 'تلقائي (أعلى جودة)',
+    };
     _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _watch());
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && (_panelOpen || _showControls)) setState(() {});
@@ -1528,7 +1678,11 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _keepScreenOn() {
     _lastWakelock = DateTime.now();
-    WakelockPlus.enable().catchError((_) {});
+    if (AppSettings.instance.keepScreenOn) {
+      WakelockPlus.enable().catchError((_) {});
+    } else {
+      WakelockPlus.disable().catchError((_) {});
+    }
   }
 
   @override
@@ -1565,14 +1719,30 @@ class _PlayerPageState extends State<PlayerPage>
       altPath = '${path.substring(0, path.length - 5)}.ts';
     }
     if (altPath != null) {
-      out.add(uri.replace(path: altPath).toString());
+      final alt = uri.replace(path: altPath).toString();
+      final pref = AppSettings.instance.streamFormat;
+      final wantM3u8 = pref == 'm3u8';
+      final wantTs = pref == 'ts';
+      final urlIsM3u8 = lower.endsWith('.m3u8');
+      if ((wantM3u8 && !urlIsM3u8) || (wantTs && urlIsM3u8)) {
+        // الصيغة المفضلة في الإعدادات تتجرب الأول، والتانية احتياطي.
+        return <String>[alt, url];
+      }
+      out.add(alt);
     }
     return out;
   }
 
   Future<void> _loadVariants() async {
-    final url = _p.url;
-    if (!url.contains('.m3u8')) return;
+    var url = _p.url;
+    if (!url.contains('.m3u8')) {
+      // لو الرابط .ts نجرب نسخته .m3u8 عشان مستويات الجودة.
+      final alt = _candidateUrls(url)
+          .where((u) => u.toLowerCase().contains('.m3u8'))
+          .toList();
+      if (alt.isEmpty) return;
+      url = alt.first;
+    }
     final session = _session;
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
@@ -1591,6 +1761,19 @@ class _PlayerPageState extends State<PlayerPage>
       final variants = parseHlsVariants(body, url);
       if (mounted && session == _session && variants.length > 1) {
         setState(() => _variants = variants);
+        // الجودة الافتراضية من الإعدادات تتطبق مرة واحدة لكل قناة.
+        final pref = AppSettings.instance.defaultQuality;
+        if (!_qualityAutoApplied && pref != 'auto') {
+          _qualityAutoApplied = true;
+          final picked =
+              pref == 'highest' ? variants.first : variants.last;
+          if (mounted && session == _session) {
+            setState(() => _qualityLabel = picked.label);
+            final pos = _controller?.value.position;
+            await _start(picked.url,
+                seekTo: _p.isLive ? null : pos, allowAlternate: false);
+          }
+        }
       }
     } catch (_) {
       // الجودة التلقائية شغالة من غير قائمة مستويات.
@@ -1721,7 +1904,8 @@ class _PlayerPageState extends State<PlayerPage>
   /// إعادة اتصال تلقائية لما البث يفصل أو يعلّق، بمحاولات متدرجة.
   void _scheduleReconnect() {
     if (!_p.isLive || _userPaused || _reconnecting || _loading) return;
-    if (_reconnectRound >= 5) {
+    final set = AppSettings.instance;
+    if (!set.autoReconnect || _reconnectRound >= set.reconnectAttempts) {
       if (mounted) {
         setState(() {
           _buffering = false;
@@ -1808,7 +1992,12 @@ class _PlayerPageState extends State<PlayerPage>
     _index = i;
     _current = _queue[_index];
     _variants = <HlsVariant>[];
-    _qualityLabel = 'تلقائي (أعلى جودة)';
+    _qualityAutoApplied = false;
+    _qualityLabel = switch (AppSettings.instance.defaultQuality) {
+      'highest' => 'أعلى جودة دايمًا',
+      'lowest' => 'أقل جودة (نت ضعيف)',
+      _ => 'تلقائي (أعلى جودة)',
+    };
     _resumed = false;
     _reconnectRound = 0;
     _reconnecting = false;
@@ -2024,9 +2213,9 @@ class _PlayerPageState extends State<PlayerPage>
     }
     final picked = await showModalBottomSheet<Object>(
       context: context,
-      builder: (ctx) => ListView(
+      builder: (ctx) => sheetSafe(ctx, ListView(
         shrinkWrap: true,
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
         children: [
           const Text('جودة البث 🎚️',
               style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
@@ -2048,10 +2237,11 @@ class _PlayerPageState extends State<PlayerPage>
               onTap: () => Navigator.pop(ctx, v),
             ),
         ],
-      ),
+      )),
     );
     if (!mounted || picked == null) return;
     final pos = _controller?.value.position;
+    _qualityAutoApplied = true;
     if (picked == 'auto') {
       setState(() => _qualityLabel = 'تلقائي (أعلى جودة)');
       await _start(_p.url, seekTo: _p.isLive ? null : pos, manual: true);
@@ -2066,9 +2256,9 @@ class _PlayerPageState extends State<PlayerPage>
     final speeds = <double>[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     final picked = await showModalBottomSheet<double>(
       context: context,
-      builder: (ctx) => ListView(
+      builder: (ctx) => sheetSafe(ctx, ListView(
         shrinkWrap: true,
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
         children: [
           const Text('سرعة التشغيل ⏩',
               style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
@@ -2081,7 +2271,7 @@ class _PlayerPageState extends State<PlayerPage>
               onTap: () => Navigator.pop(ctx, s),
             ),
         ],
-      ),
+      )),
     );
     if (picked == null || !mounted) return;
     setState(() => _speed = picked);
@@ -4498,8 +4688,8 @@ class _IptvPageState extends State<IptvPage> {
       context: context,
       isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+        builder: (ctx, setSheet) => sheetSafe(ctx, Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4593,7 +4783,7 @@ class _IptvPageState extends State<IptvPage> {
               ),
             ],
           ),
-        ),
+        )),
       ),
     );
   }
@@ -4826,6 +5016,19 @@ class _IptvPageState extends State<IptvPage> {
             icon: const Icon(Icons.switch_account),
             onPressed: _showAccounts,
           ),
+          IconButton(
+            tooltip: 'الإعدادات ⚙️',
+            icon: const Icon(Icons.settings),
+            onPressed: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsPage()),
+              );
+              if (mounted) {
+                await _loadSaved();
+                if (mounted) setState(() => _revision++);
+              }
+            },
+          ),
         ],
       ),
       body: _WatermarkBackground(child: LayoutBuilder(
@@ -4921,7 +5124,8 @@ class _IptvPageState extends State<IptvPage> {
             : null,
       ),
       body: ListView(
-        padding: const EdgeInsets.all(18),
+        padding: EdgeInsets.fromLTRB(
+            18, 18, 18, 18 + MediaQuery.of(context).viewPadding.bottom),
         children: [
           const Icon(Icons.satellite_alt,
               size: 64, color: Color(0xFF22C55E)),
@@ -5519,8 +5723,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(18),
+      builder: (ctx) => sheetSafe(ctx, Padding(
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
         child: FutureBuilder<List<EpgEntry>>(
           future: epgFuture,
           builder: (context, snap) {
@@ -5581,7 +5785,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
             );
           },
         ),
-      ),
+      )),
     );
   }
 
@@ -5590,11 +5794,11 @@ class _CatalogSectionState extends State<_CatalogSection> {
     final visible = _visible;
     final width = MediaQuery.of(context).size.width;
     final isLive = widget.type == 'live';
-    final columns = width > 1600
+    final columns = gridColumns(width > 1600
         ? 9
         : (width > 1300
             ? 8
-            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3))));
+            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3)))));
     return Column(
       children: [
         Padding(
@@ -6499,11 +6703,11 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
       );
     }
     final width = MediaQuery.of(context).size.width;
-    final columns = width > 1600
+    final columns = gridColumns(width > 1600
         ? 9
         : (width > 1300
             ? 8
-            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3))));
+            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3)))));
     return RefreshIndicator(
       onRefresh: _load,
       child: GridView.builder(
@@ -6581,6 +6785,997 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
           );
         },
       ),
+    );
+  }
+}
+
+// ============================================================
+// الإعدادات ⚙️ — الحسابات الشغالة، الجهاز والمشغلات، والتحكم
+// في كل حاجة في البرنامج. كل إعداد بيتحفظ وبيتطبق فعلًا.
+// ============================================================
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  List<XtreamAccount> _accounts = <XtreamAccount>[];
+  String? _activeAccountId;
+  List<M3uListEntry> _lists = <M3uListEntry>[];
+  String? _activeListId;
+  List<String> _profiles = <String>['الأساسي'];
+  String _profile = 'الأساسي';
+  bool _kidsOn = false;
+  bool _hasPin = false;
+  int _mediaRecent = 0;
+  bool _loading = true;
+  bool _updatingLists = false;
+
+  AppSettings get _set => AppSettings.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final accounts = await loadXtreamAccounts();
+    final activeAccountId = await activeXtreamAccountId();
+    final lists = await loadM3uLists();
+    final activeListId = await activeM3uListId();
+    if (!mounted) return;
+    setState(() {
+      _accounts = accounts;
+      _activeAccountId = activeAccountId ??
+          (accounts.isEmpty ? null : accounts.first.id);
+      _lists = lists;
+      _activeListId =
+          activeListId ?? (lists.isEmpty ? null : lists.first.id);
+      _profiles = prefs.getStringList(_kXtProfilesKey) ?? <String>['الأساسي'];
+      if (_profiles.isEmpty) _profiles = <String>['الأساسي'];
+      _profile = prefs.getString(_kXtProfileKey) ?? _profiles.first;
+      if (!_profiles.contains(_profile)) _profile = _profiles.first;
+      _kidsOn = prefs.getBool(_kKidsOnKey) ?? false;
+      _hasPin = (prefs.getString(_kKidsPinKey) ?? '').isNotEmpty;
+      _mediaRecent =
+          (prefs.getStringList(_kMediaRecentKey) ?? <String>[]).length;
+      _loading = false;
+    });
+  }
+
+  void _snack(String text) {
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
+
+  Future<bool> _confirm(String title, String body, String okLabel) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('لأ')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(okLabel)),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  // ---------- حسابات Xtream ----------
+  Future<void> _activateAccount(XtreamAccount a) async {
+    await saveXtreamAccounts(_accounts, a.id);
+    if (!mounted) return;
+    setState(() => _activeAccountId = a.id);
+    _snack('الحساب الشغال دلوقتي: ${a.name} ✅');
+  }
+
+  Future<void> _deleteAccount(XtreamAccount a) async {
+    if (!await _confirm('حذف حساب ${a.name}؟',
+        'هيتمسح السيرفر واسم المستخدم وكلمة السر بتوع الحساب ده من الجهاز بس. باقي الحسابات مش هتتأثر.',
+        'امسح الحساب')) {
+      return;
+    }
+    final accounts = _accounts.where((e) => e.id != a.id).toList();
+    final activeId = _activeAccountId == a.id
+        ? (accounts.isEmpty ? null : accounts.first.id)
+        : _activeAccountId;
+    await saveXtreamAccounts(accounts, activeId);
+    if (!mounted) return;
+    setState(() {
+      _accounts = accounts;
+      _activeAccountId = activeId;
+    });
+  }
+
+  Future<void> _addOrEditAccount([XtreamAccount? existing]) async {
+    final nameCtl = TextEditingController(text: existing?.name ?? '');
+    final serverCtl = TextEditingController(text: existing?.server ?? '');
+    final userCtl = TextEditingController(text: existing?.user ?? '');
+    final passCtl = TextEditingController(text: existing?.pass ?? '');
+    var busy = false;
+    String? error;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(existing == null
+              ? 'حساب Xtream جديد 📡'
+              : 'تعديل ${existing.name} 📡'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (error != null) ...[
+                  Text(error!,
+                      style: const TextStyle(color: Colors.redAccent)),
+                  const SizedBox(height: 10),
+                ],
+                TextField(
+                  controller: nameCtl,
+                  decoration: const InputDecoration(
+                      hintText: 'اسم الحساب (زي: اشتراك البيت)'),
+                ),
+                TextField(
+                  controller: serverCtl,
+                  keyboardType: TextInputType.url,
+                  textDirection: TextDirection.ltr,
+                  decoration: const InputDecoration(
+                      hintText: 'رابط السيرفر http://example-server:8080'),
+                ),
+                TextField(
+                  controller: userCtl,
+                  textDirection: TextDirection.ltr,
+                  decoration:
+                      const InputDecoration(hintText: 'اسم المستخدم'),
+                ),
+                TextField(
+                  controller: passCtl,
+                  obscureText: true,
+                  textDirection: TextDirection.ltr,
+                  decoration:
+                      const InputDecoration(hintText: 'كلمة السر'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: busy ? null : () => Navigator.pop(ctx, false),
+                child: const Text('إلغاء')),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      final server =
+                          XtreamCreds.normalizeServer(serverCtl.text);
+                      final user = userCtl.text.trim();
+                      final pass = passCtl.text.trim();
+                      if (server.isEmpty || user.isEmpty || pass.isEmpty) {
+                        setDlg(() =>
+                            error = 'املأ السيرفر واسم المستخدم وكلمة السر');
+                        return;
+                      }
+                      setDlg(() {
+                        busy = true;
+                        error = null;
+                      });
+                      try {
+                        final expiry =
+                            await XtreamClient(XtreamCreds(server, user, pass))
+                                .authenticate();
+                        final account = XtreamAccount(
+                          id: existing?.id ?? _newEntryId(),
+                          name: nameCtl.text.trim().isNotEmpty
+                              ? nameCtl.text.trim()
+                              : (existing?.name ??
+                                  'حسابي ${_accounts.length + 1}'),
+                          server: server,
+                          user: user,
+                          pass: pass,
+                          expiry: expiry,
+                        );
+                        final accounts = <XtreamAccount>[
+                          for (final e in _accounts)
+                            if (e.id != account.id) e,
+                          account,
+                        ];
+                        await saveXtreamAccounts(accounts, account.id);
+                        if (ctx.mounted) Navigator.pop(ctx, true);
+                      } catch (_) {
+                        setDlg(() {
+                          busy = false;
+                          error =
+                              'الدخول ما نجحش. اتأكد من رابط السيرفر واسم المستخدم وكلمة السر بتوع اشتراكك، وإن الاشتراك لسه ساري.';
+                        });
+                      }
+                    },
+              child: Text(busy ? 'بيتحقق…' : 'دخول وحفظ ✅'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      await _load();
+      _snack('اتحفظ الحساب وبقى هو الشغال ✅');
+    }
+  }
+
+  // ---------- قوائم M3U / M3U8 ----------
+  Future<void> _activateList(M3uListEntry e) async {
+    await saveM3uLists(_lists, e.id);
+    if (!mounted) return;
+    setState(() => _activeListId = e.id);
+    _snack('القائمة الشغالة دلوقتي: ${e.name} ✅');
+  }
+
+  Future<void> _deleteList(M3uListEntry e) async {
+    if (!await _confirm('حذف ${e.name}؟',
+        'هيتمسح محتوى القائمة دي من الجهاز بس. باقي القوائم مش هتتأثر.',
+        'امسح')) {
+      return;
+    }
+    final lists = _lists.where((x) => x.id != e.id).toList();
+    final activeId = _activeListId == e.id
+        ? (lists.isEmpty ? null : lists.first.id)
+        : _activeListId;
+    await saveM3uLists(lists, activeId);
+    if (!mounted) return;
+    setState(() {
+      _lists = lists;
+      _activeListId = activeId;
+    });
+  }
+
+  Future<void> _openM3uLists() async {
+    await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const M3uListsPage()),
+    );
+    if (mounted) await _load();
+  }
+
+  // ---------- البروفايلات ووضع الأطفال ----------
+  Future<void> _switchProfile(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kXtProfileKey, name);
+    if (mounted) setState(() => _profile = name);
+  }
+
+  Future<String?> _askText(String title, String hint,
+      {bool pin = false, String initial = ''}) async {
+    final ctl = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          keyboardType: pin ? TextInputType.number : TextInputType.text,
+          obscureText: pin,
+          maxLength: pin ? 4 : null,
+          decoration: InputDecoration(hintText: hint),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: const Text('تمام')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _addProfile() async {
+    final name = await _askText('بروفايل جديد 👤', 'اسم البروفايل');
+    if (name == null || name.isEmpty || _profiles.contains(name)) return;
+    final prefs = await SharedPreferences.getInstance();
+    final updated = <String>[..._profiles, name];
+    await prefs.setStringList(_kXtProfilesKey, updated);
+    if (!mounted) return;
+    setState(() => _profiles = updated);
+    await _switchProfile(name);
+  }
+
+  Future<void> _deleteProfile(String name) async {
+    if (_profiles.length <= 1) {
+      _snack('لازم يفضل بروفايل واحد على الأقل');
+      return;
+    }
+    if (!await _confirm('حذف بروفايل $name؟',
+        'هيتمسح البروفايل ومفضلته وآخر ما اتشاف بتاعه من الجهاز.', 'امسح')) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final updated = _profiles.where((e) => e != name).toList();
+    await prefs.setStringList(_kXtProfilesKey, updated);
+    await prefs.remove(_favPrefsKey(name));
+    await prefs.remove(_recentPrefsKey(name));
+    if (!mounted) return;
+    setState(() => _profiles = updated);
+    if (_profile == name) await _switchProfile(updated.first);
+  }
+
+  Future<bool> _checkPin(String title) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pin = prefs.getString(_kKidsPinKey) ?? '';
+    if (pin.isEmpty) return true;
+    final entered = await _askText(title, '٤ أرقام', pin: true);
+    return entered == pin;
+  }
+
+  Future<void> _toggleKids(bool on) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (on) {
+      if (!_hasPin) {
+        final pin = await _askText(
+            'وضع الأطفال 🧒 — حط رقم سري ٤ أرقام', 'الرقم السري',
+            pin: true);
+        if (pin == null || pin.length != 4) return;
+        await prefs.setString(_kKidsPinKey, pin);
+        _hasPin = true;
+      }
+      await prefs.setBool(_kKidsOnKey, true);
+      if (mounted) setState(() => _kidsOn = true);
+    } else {
+      if (!await _checkPin('اقفل وضع الأطفال 🔒')) {
+        _snack('الرقم السري غلط');
+        return;
+      }
+      await prefs.setBool(_kKidsOnKey, false);
+      if (mounted) setState(() => _kidsOn = false);
+    }
+  }
+
+  Future<void> _changePin() async {
+    if (_hasPin && !await _checkPin('الرقم السري الحالي 🔒')) {
+      _snack('الرقم السري غلط');
+      return;
+    }
+    final pin =
+        await _askText('الرقم السري الجديد 🧒', '٤ أرقام', pin: true);
+    if (pin == null || pin.length != 4) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kKidsPinKey, pin);
+    if (mounted) setState(() => _hasPin = true);
+    _snack('اتغير الرقم السري ✅');
+  }
+
+  // ---------- مسح وتحديث وإعادة ضبط ----------
+  Future<void> _clearRecent() async {
+    if (!await _confirm('مسح آخر ما اتشاف؟',
+        'هيتمسح آخر ما اتشاف لكل البروفايلات وآخر روابط الميديا وأماكن وقوف الأفلام.', 'امسح')) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    for (final key in prefs.getKeys().toList()) {
+      if (key.startsWith('xt_recent_') ||
+          key.startsWith('resume_') ||
+          key == _kMediaRecentKey) {
+        await prefs.remove(key);
+      }
+    }
+    if (mounted) setState(() => _mediaRecent = 0);
+    _snack('اتمسح آخر ما اتشاف ✅');
+  }
+
+  Future<void> _clearFavorites() async {
+    if (!await _confirm('مسح المفضلة؟',
+        'هيتمسح كل المفضلة: قنوات الشاشة الرئيسية ومفضلة كل البروفايلات.', 'امسح')) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    for (final key in prefs.getKeys().toList()) {
+      if (key == 'favorites' || key.startsWith('xt_favs_')) {
+        await prefs.remove(key);
+      }
+    }
+    _snack('اتمسحت المفضلة ✅');
+  }
+
+  Future<void> _updateLists() async {
+    if (_updatingLists) return;
+    setState(() => _updatingLists = true);
+    final done = <String>[];
+    // قائمة القنوات الأصلية من channels.json.
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final uri = Uri.parse(kRemoteChannelsUrl).replace(queryParameters: {
+        't': DateTime.now().millisecondsSinceEpoch.toString(),
+      });
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      if (response.statusCode == 200) {
+        final body = await response
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 20));
+        final decoded = jsonDecode(body);
+        final raw = decoded is Map ? decoded['channels'] : decoded;
+        if (raw is List && raw.length >= 10) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_kCacheJsonKey, body);
+          await prefs.setInt(
+              _kCacheAtKey, DateTime.now().millisecondsSinceEpoch);
+          final v = decoded is Map
+              ? (decoded['version'] ?? '').toString()
+              : '';
+          if (v.isNotEmpty) await prefs.setString(_kCacheVersionKey, v);
+          done.add('القنوات الأصلية');
+        }
+      }
+    } catch (_) {}
+    client.close(force: true);
+    // القائمة الشغالة M3U/M3U8 من رابطها لو ليها رابط.
+    M3uListEntry? active;
+    for (final e in _lists) {
+      if (e.id == _activeListId) active = e;
+    }
+    if (active != null && active.sourceUrl.isNotEmpty) {
+      try {
+        final (text, source) = await fetchM3uFromUrl(active.sourceUrl,
+            preferredName: active.name);
+        final parsed = parseM3uFull(text);
+        final updated = M3uListEntry(
+          id: active.id,
+          name: active.name,
+          text: text,
+          source: source,
+          atMs: DateTime.now().millisecondsSinceEpoch,
+          epgUrl: parsed.epgUrl.isNotEmpty ? parsed.epgUrl : active.epgUrl,
+          sourceUrl: active.sourceUrl,
+          count: parsed.channels.length,
+        );
+        final lists = _lists
+            .map((e) => e.id == updated.id ? updated : e)
+            .toList();
+        await saveM3uLists(lists, _activeListId);
+        done.add('قائمة ${active.name} (${parsed.channels.length})');
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() => _updatingLists = false);
+    await _load();
+    _snack(done.isEmpty
+        ? 'التحديث ما وصلش، القوائم الحالية شغالة زي ما هي'
+        : 'اتحدثت: ${done.join(' • ')} ✅');
+  }
+
+  Future<void> _resetSettings() async {
+    if (!await _confirm('إعادة ضبط الإعدادات؟',
+        'هترجع إعدادات المشغل والشكل للافتراضي. الحسابات والقوائم والمفضلة مش هتتمسح.', 'رجّع الافتراضي')) {
+      return;
+    }
+    await _set.reset();
+    if (mounted) setState(() {});
+    _snack('رجعت الإعدادات للافتراضي ✅');
+  }
+
+  // ---------- أجزاء الشاشة ----------
+  Widget _section(String title, List<Widget> children) {
+    return Card(
+      color: const Color(0xFF16213A),
+      margin: const EdgeInsets.only(bottom: 14),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title,
+                style:
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+            const SizedBox(height: 8),
+            ...children,
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _infoRow(IconData icon, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: const Color(0xFF22C55E)),
+          const SizedBox(width: 10),
+          Expanded(
+              child: Text(label,
+                  style: const TextStyle(fontWeight: FontWeight.w700))),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(value,
+                textAlign: TextAlign.end,
+                style: const TextStyle(color: Colors.white70)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _switchRow(String title, String subtitle, bool value,
+      ValueChanged<bool> onChanged) {
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+      subtitle: Text(subtitle, style: const TextStyle(color: Colors.white54)),
+      value: value,
+      onChanged: (v) async {
+        onChanged(v);
+        await _set.save();
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
+  Widget _choiceRow(String title, List<(String, String)> options,
+      String current, ValueChanged<String> onPick) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final o in options)
+                ChoiceChip(
+                  label: Text(o.$2),
+                  selected: current == o.$1,
+                  onSelected: (_) async {
+                    onPick(o.$1);
+                    await _set.save();
+                    if (mounted) setState(() {});
+                  },
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sliderRow(String title, double value, double min, double max,
+      String label, ValueChanged<double> onChanged) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                  child: Text(title,
+                      style: const TextStyle(fontWeight: FontWeight.w700))),
+              Text(label, style: const TextStyle(color: Colors.white70)),
+            ],
+          ),
+          Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: (v) {
+              onChanged(v);
+              AppSettings.revision.value++;
+              setState(() {});
+            },
+            onChangeEnd: (_) => _set.save(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String get _platformName {
+    if (kIsWeb) return 'ويب';
+    if (Platform.isAndroid) return 'أندرويد 📱';
+    if (Platform.isWindows) return 'ويندوز 🖥️';
+    if (Platform.isIOS) return 'آيفون/آيباد';
+    if (Platform.isMacOS) return 'ماك';
+    if (Platform.isLinux) return 'لينكس';
+    return Platform.operatingSystem;
+  }
+
+  String get _engineName {
+    if (!kIsWeb && Platform.isWindows) {
+      return 'fvp (FFmpeg) — تسريع D3D11/NVDEC لو متاح';
+    }
+    if (!kIsWeb && Platform.isAndroid) {
+      return 'ExoPlayer (مشغل أندرويد) عبر video_player';
+    }
+    return 'مشغل الجهاز عبر video_player';
+  }
+
+  String get _formatsText {
+    if (!kIsWeb && Platform.isWindows) {
+      return 'HLS ‏(.m3u8) • TS • MP4 • MKV • AVI • MOV • MP3/AAC/FLAC — بمحرك FFmpeg';
+    }
+    return 'HLS ‏(.m3u8) • DASH ‏(.mpd) • TS مباشر • MP4 • MP3/AAC — وMKV/AVI/MOV حسب كودك الجهاز';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final size = mq.size;
+    final activeAccount = _accounts
+        .where((a) => a.id == _activeAccountId)
+        .cast<XtreamAccount?>()
+        .firstWhere((a) => a != null, orElse: () => null);
+    final activeList = _lists
+        .where((e) => e.id == _activeListId)
+        .cast<M3uListEntry?>()
+        .firstWhere((e) => e != null, orElse: () => null);
+    final originalPlayable =
+        kEmbeddedChannels.where((c) => c.playable).length;
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('الإعدادات ⚙️'),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _WatermarkBackground(
+              child: ListView(
+                padding: EdgeInsets.fromLTRB(
+                    14, 14, 14, 24 + mq.viewPadding.bottom),
+                children: [
+                  // ----- الحسابات الشغالة -----
+                  _section('الحسابات الشغالة 📡', [
+                    const Text('حسابات IPTV (Xtream)',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF22C55E))),
+                    if (_accounts.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8),
+                        child: Text('لسه مفيش حسابات Xtream محفوظة.',
+                            style: TextStyle(color: Colors.white60)),
+                      ),
+                    for (final a in _accounts)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                            a.id == _activeAccountId
+                                ? Icons.check_circle
+                                : Icons.satellite_alt,
+                            color: const Color(0xFF22C55E)),
+                        title: Text(a.name,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w900)),
+                        subtitle: Text(
+                          '${a.id == _activeAccountId ? 'شغال دلوقتي ✅ • ' : ''}${a.server}'
+                          '${a.expiry == null || a.expiry!.isEmpty ? '' : ' • الاشتراك لحد ${a.expiry}'}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: PopupMenuButton<String>(
+                          tooltip: 'خيارات الحساب',
+                          onSelected: (v) {
+                            if (v == 'activate') _activateAccount(a);
+                            if (v == 'edit') _addOrEditAccount(a);
+                            if (v == 'delete') _deleteAccount(a);
+                          },
+                          itemBuilder: (_) => <PopupMenuEntry<String>>[
+                            if (a.id != _activeAccountId)
+                              const PopupMenuItem<String>(
+                                  value: 'activate',
+                                  child: Text('▶️ شغّل الحساب ده')),
+                            const PopupMenuItem<String>(
+                                value: 'edit',
+                                child: Text('✏️ تعديل الحساب')),
+                            const PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Text('🗑️ حذف الحساب')),
+                          ],
+                        ),
+                        onTap: a.id == _activeAccountId
+                            ? null
+                            : () => _activateAccount(a),
+                      ),
+                    FilledButton.icon(
+                      onPressed: () => _addOrEditAccount(),
+                      icon: const Icon(Icons.add),
+                      label: const Text('حساب Xtream جديد'),
+                    ),
+                    const Divider(height: 28),
+                    const Text('قوائم M3U / M3U8',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF22C55E))),
+                    if (_lists.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8),
+                        child: Text('لسه مفيش قوائم M3U/M3U8 محفوظة.',
+                            style: TextStyle(color: Colors.white60)),
+                      ),
+                    for (final e in _lists)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                            e.id == _activeListId
+                                ? Icons.check_circle
+                                : Icons.folder_open,
+                            color: const Color(0xFF22C55E)),
+                        title: Text(e.name,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w900)),
+                        subtitle: Text(
+                          '${e.id == _activeListId ? 'شغالة دلوقتي ✅ • ' : ''}'
+                          '${e.channelCount} قناة/محتوى'
+                          '${e.source.isEmpty ? '' : ' • ${e.source}'}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: PopupMenuButton<String>(
+                          tooltip: 'خيارات القائمة',
+                          onSelected: (v) {
+                            if (v == 'activate') _activateList(e);
+                            if (v == 'manage') _openM3uLists();
+                            if (v == 'delete') _deleteList(e);
+                          },
+                          itemBuilder: (_) => <PopupMenuEntry<String>>[
+                            if (e.id != _activeListId)
+                              const PopupMenuItem<String>(
+                                  value: 'activate',
+                                  child: Text('▶️ شغّل القائمة دي')),
+                            const PopupMenuItem<String>(
+                                value: 'manage',
+                                child: Text('🔄 تعديل/تحديث المحتوى')),
+                            const PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Text('🗑️ حذف القائمة')),
+                          ],
+                        ),
+                        onTap: e.id == _activeListId
+                            ? null
+                            : () => _activateList(e),
+                      ),
+                    FilledButton.tonalIcon(
+                      onPressed: _openM3uLists,
+                      icon: const Icon(Icons.folder_open),
+                      label: const Text('إضافة/إدارة قوائم M3U/M3U8 📂'),
+                    ),
+                  ]),
+                  // ----- الجهاز والمشغلات -----
+                  _section('الجهاز والمشغلات 🖥️', [
+                    _infoRow(Icons.devices, 'المنصة', _platformName),
+                    _infoRow(
+                        Icons.info_outline,
+                        'نظام التشغيل',
+                        kIsWeb
+                            ? 'ويب'
+                            : '${Platform.operatingSystem} ${Platform.operatingSystemVersion}'),
+                    _infoRow(Icons.aspect_ratio, 'مقاس الشاشة',
+                        '${size.width.round()}×${size.height.round()} • كثافة ${mq.devicePixelRatio.toStringAsFixed(1)}x • ${size.width >= size.height ? 'عرضي' : 'طولي'}'),
+                    if (!kIsWeb)
+                      _infoRow(Icons.memory, 'أنوية المعالج',
+                          '${Platform.numberOfProcessors}'),
+                    _infoRow(Icons.play_circle_fill, 'محرك التشغيل الشغال',
+                        _engineName),
+                    _infoRow(Icons.movie, 'الصيغ المدعومة', _formatsText),
+                    _infoRow(Icons.language, 'البروتوكولات',
+                        'HTTP/HTTPS • HLS • Xtream Codes API • ملفات M3U/M3U8 • دليل EPG ‏(XMLTV) • ملفات من الجهاز'),
+                    const Divider(height: 24),
+                    const Text('حالة المصادر الشغالة',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF22C55E))),
+                    _infoRow(
+                        Icons.satellite_alt,
+                        'Xtream IPTV',
+                        _accounts.isEmpty
+                            ? 'مش مضاف'
+                            : '${_accounts.length} حساب • الشغال: ${activeAccount?.name ?? '-'}'
+                                '${activeAccount?.expiry == null || activeAccount!.expiry!.isEmpty ? '' : ' • لحد ${activeAccount.expiry}'}'),
+                    _infoRow(
+                        Icons.folder_open,
+                        'M3U / M3U8',
+                        _lists.isEmpty
+                            ? 'مش مضاف'
+                            : '${_lists.length} قائمة • الشغالة: ${activeList?.name ?? '-'} • ${activeList?.channelCount ?? 0} قناة/محتوى'),
+                    _infoRow(Icons.live_tv, 'القنوات الأصلية',
+                        '${kEmbeddedChannels.length} قناة • $originalPlayable بث رسمي مباشر • الباقي بتردده'),
+                    _infoRow(Icons.folder, 'ميديا الجهاز',
+                        'تشغيل ملف/رابط مباشر • $_mediaRecent رابط محفوظ في آخر ميديا'),
+                    _infoRow(Icons.person, 'البروفايل الشغال',
+                        '$_profile${_kidsOn ? ' • وضع الأطفال شغال 🧒' : ''}'),
+                  ]),
+                  // ----- المشغل -----
+                  _section('المشغل والبث ▶️', [
+                    _switchRow('الشاشة تفضل منورة',
+                        'ما تطفيش طول ما القناة أو الفيلم شغال',
+                        _set.keepScreenOn, (v) => _set.keepScreenOn = v),
+                    _switchRow('إعادة اتصال تلقائية',
+                        'لو البث فصل أو علّق يرجع لوحده',
+                        _set.autoReconnect, (v) => _set.autoReconnect = v),
+                    _sliderRow(
+                        'عدد محاولات إعادة الاتصال',
+                        _set.reconnectAttempts.toDouble(),
+                        0,
+                        10,
+                        '${_set.reconnectAttempts}',
+                        (v) => _set.reconnectAttempts = v.round()),
+                    _choiceRow(
+                        'صيغة البث المفضلة',
+                        const [
+                          ('auto', 'تلقائي'),
+                          ('m3u8', 'M3U8 ‏(HLS)'),
+                          ('ts', 'TS'),
+                        ],
+                        _set.streamFormat,
+                        (v) => _set.streamFormat = v),
+                    _choiceRow(
+                        'الجودة الافتراضية',
+                        const [
+                          ('auto', 'تلقائي حسب النت'),
+                          ('highest', 'أعلى جودة'),
+                          ('lowest', 'أقل جودة'),
+                        ],
+                        _set.defaultQuality,
+                        (v) => _set.defaultQuality = v),
+                    _switchRow('لوجو وترمارك في المشغل',
+                        'علامة خفيفة في ركن البث وخلفية الشاشات',
+                        _set.watermarkOn, (v) => _set.watermarkOn = v),
+                    if (_set.watermarkOn) ...[
+                      _sliderRow(
+                          'شفافية اللوجو',
+                          _set.watermarkOpacity,
+                          0.05,
+                          0.9,
+                          '${(_set.watermarkOpacity * 100).round()}%',
+                          (v) => _set.watermarkOpacity = v),
+                      _sliderRow(
+                          'حجم اللوجو',
+                          _set.watermarkScale,
+                          0.5,
+                          1.8,
+                          '${(_set.watermarkScale * 100).round()}%',
+                          (v) => _set.watermarkScale = v),
+                    ],
+                  ]),
+                  // ----- الشكل -----
+                  _section('الشكل واللغة 🎨', [
+                    _sliderRow('حجم الخط', _set.fontScale, 0.85, 1.3,
+                        '${(_set.fontScale * 100).round()}%',
+                        (v) => _set.fontScale = v),
+                    _choiceRow(
+                        'حجم كروت الشبكة',
+                        const [
+                          ('-1', 'كروت أكبر'),
+                          ('0', 'عادي'),
+                          ('1', 'كروت أصغر'),
+                        ],
+                        '${_set.gridDelta}',
+                        (v) => _set.gridDelta = int.tryParse(v) ?? 0),
+                    _choiceRow(
+                        'اتجاه الواجهة',
+                        const [
+                          ('rtl', 'عربي (يمين لشمال)'),
+                          ('ltr', 'English direction'),
+                        ],
+                        _set.rtl ? 'rtl' : 'ltr',
+                        (v) => _set.rtl = v == 'rtl'),
+                    _switchRow('تحديث القنوات تلقائيًا',
+                        'قائمة القنوات الأصلية تتحدث عند الفتح وكل ٦ ساعات',
+                        _set.autoUpdateChannels,
+                        (v) => _set.autoUpdateChannels = v),
+                  ]),
+                  // ----- البروفايلات والأطفال -----
+                  _section('البروفايلات ووضع الأطفال 👤', [
+                    for (final name in _profiles)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                            name == _profile
+                                ? Icons.check_circle
+                                : Icons.account_circle,
+                            color: const Color(0xFF22C55E)),
+                        title: Text(name,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w900)),
+                        subtitle: Text(name == _profile
+                            ? 'الشغال دلوقتي ✅'
+                            : 'مفضلة وآخر ما اتشاف لوحده'),
+                        trailing: IconButton(
+                          tooltip: 'حذف البروفايل',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () => _deleteProfile(name),
+                        ),
+                        onTap: name == _profile
+                            ? null
+                            : () => _switchProfile(name),
+                      ),
+                    FilledButton.tonalIcon(
+                      onPressed: _addProfile,
+                      icon: const Icon(Icons.person_add),
+                      label: const Text('بروفايل جديد'),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('وضع الأطفال 🧒',
+                          style: TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: const Text(
+                          'محتوى الأطفال بس، والقفل برقم سري ٤ أرقام',
+                          style: TextStyle(color: Colors.white54)),
+                      value: _kidsOn,
+                      onChanged: _toggleKids,
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.pin),
+                      title: Text(_hasPin
+                          ? 'تغيير الرقم السري'
+                          : 'حط رقم سري لوضع الأطفال'),
+                      trailing: const Icon(Icons.chevron_left),
+                      onTap: _changePin,
+                    ),
+                  ]),
+                  // ----- البيانات والبرنامج -----
+                  _section('البيانات والبرنامج ℹ️', [
+                    _infoRow(Icons.apps, 'البرنامج', 'Smakovic TV 📺'),
+                    _infoRow(Icons.tag, 'النسخة', kAppVersion),
+                    const SizedBox(height: 8),
+                    FilledButton.icon(
+                      onPressed: _updatingLists ? null : _updateLists,
+                      icon: _updatingLists
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child:
+                                  CircularProgressIndicator(strokeWidth: 2.4),
+                            )
+                          : const Icon(Icons.refresh),
+                      label: const Text('تحديث القوائم دلوقتي 🔄'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _clearRecent,
+                      icon: const Icon(Icons.history),
+                      label: const Text('مسح آخر ما اتشاف'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _clearFavorites,
+                      icon: const Icon(Icons.star_border),
+                      label: const Text('مسح المفضلة'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _resetSettings,
+                      icon: const Icon(Icons.restart_alt),
+                      label: const Text('إعادة ضبط الإعدادات'),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.only(top: 10),
+                      child: Text(
+                        'الحسابات والقوائم والإعدادات كلها محفوظة على جهازك بس. البرنامج مفيهوش أي سيرفر أو حساب جاهز.',
+                        style: TextStyle(color: Colors.white54, height: 1.5),
+                      ),
+                    ),
+                  ]),
+                ],
+              ),
+            ),
     );
   }
 }
