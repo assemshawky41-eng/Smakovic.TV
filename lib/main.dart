@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -22,7 +24,42 @@ class Channel {
   final String? stream; // بث رسمي مجاني مباشر إن وجد
   const Channel(this.name, this.category, this.freq, [this.stream]);
   bool get playable => stream != null;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'category': category,
+        'freq': freq,
+        if (stream != null) 'stream': stream,
+      };
+
+  static Channel? fromJson(Object? value) {
+    if (value is! Map) return null;
+    final name = (value['name'] ?? '').toString().trim();
+    final category = (value['category'] ?? '').toString().trim();
+    final freq = (value['freq'] ?? '').toString().trim();
+    var stream = (value['stream'] ?? '').toString().trim();
+    if (name.isEmpty || category.isEmpty || freq.isEmpty) return null;
+    if (stream.isNotEmpty) {
+      final uri = Uri.tryParse(stream);
+      // روابط البث الرسمية الآمنة فقط؛ أي رابط غير HTTPS يتشال ويبقى التردد.
+      if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+        stream = '';
+      }
+    }
+    return Channel(name, category, freq, stream.isEmpty ? null : stream);
+  }
 }
+
+// قائمة القنوات بتتحدث من ملف channels.json في ريبو البرنامج على GitHub
+// (مجاني). لو الملف مش متاح لأي سبب، البرنامج بيشتغل بآخر نسخة محفوظة
+// على الجهاز، ولو مفيش محفوظة بيشتغل بالقائمة المدمجة تحت.
+const String kRemoteChannelsUrl =
+    'https://raw.githubusercontent.com/assemshawky41-eng/Smakovic.TV/main/channels.json';
+const String _kCacheJsonKey = 'channels_cache_json';
+const String _kCacheAtKey = 'channels_cache_at';
+const String _kCacheVersionKey = 'channels_cache_version';
+const Duration _kAutoRefreshEvery = Duration(hours: 6);
+
 
 const String kCatEgypt = 'مصرية ومنوعات';
 const String kCatNile = 'باقات نايل';
@@ -59,7 +96,7 @@ const String _sQuran =
 const String _sSunnah =
     'https://live.kwikmotion.com/sbasunnahlive/sunnahpublish/sunnah.smil/playlist.m3u8';
 
-const List<Channel> kChannels = [
+const List<Channel> kEmbeddedChannels = [
   // 1) مصرية عامة ومنوعات
   Channel('ON E', kCatEgypt, '11861 رأسي V'),
   Channel('ON Drama', kCatEgypt, '11861 رأسي V'),
@@ -184,10 +221,181 @@ class _HomePageState extends State<HomePage> {
   Set<String> _favorites = <String>{};
   final TextEditingController _search = TextEditingController();
 
+  // القائمة الحالية: تبدأ بالمدمجة، ثم آخر نسخة محفوظة، ثم تحديث أونلاين.
+  List<Channel> _channels = kEmbeddedChannels;
+  bool _updating = false;
+  String _updateStatus = 'القائمة المدمجة داخل البرنامج';
+  String? _listVersion;
+  bool _remoteLoaded = false;
+  Timer? _autoRefreshTimer;
+
   @override
   void initState() {
     super.initState();
     _loadFavorites();
+    _loadCachedChannels();
+    // تحديث تلقائي كل ما البرنامج يفتح، وكل ٦ ساعات وهو مفتوح.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _refreshChannels(manual: false);
+    });
+    _autoRefreshTimer = Timer.periodic(
+      _kAutoRefreshEvery,
+      (_) => _refreshChannels(manual: false),
+    );
+  }
+
+  @override
+  void dispose() {
+    _autoRefreshTimer?.cancel();
+    _search.dispose();
+    super.dispose();
+  }
+
+  List<String> get _categories {
+    final present = _channels.map((c) => c.category).toSet();
+    final known = kCategories
+        .where((c) =>
+            c == 'الكل' ||
+            c == 'شغالة الآن ▶️' ||
+            c == 'المفضلة ⭐' ||
+            present.contains(c))
+        .toList();
+    final extra = present.where((c) => !known.contains(c)).toList()..sort();
+    return <String>[...known, ...extra];
+  }
+
+  List<Channel>? _parseChannelList(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      Object? rawList;
+      if (decoded is Map) {
+        rawList = decoded['channels'];
+      } else if (decoded is List) {
+        rawList = decoded;
+      }
+      if (rawList is! List) return null;
+      final seen = <String>{};
+      final out = <Channel>[];
+      for (final item in rawList) {
+        final ch = Channel.fromJson(item);
+        if (ch == null) continue;
+        final key = '${ch.category}|${ch.name}';
+        if (!seen.add(key)) continue;
+        out.add(ch);
+        if (out.length >= 2000) break;
+      }
+      // حماية: تحديث ناقص أو بايظ ما يبوظش القائمة الشغالة.
+      if (out.length < 10) return null;
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _parseVersion(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        final v = (decoded['version'] ?? decoded['updatedAt'] ?? '')
+            .toString()
+            .trim();
+        return v.isEmpty ? null : v;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  String _formatDateTime(DateTime dt) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}/${two(dt.month)}/${two(dt.day)} '
+        '${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  Future<void> _loadCachedChannels() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final body = prefs.getString(_kCacheJsonKey);
+      if (body == null || body.isEmpty) return;
+      final parsed = _parseChannelList(body);
+      if (parsed == null || !mounted || _remoteLoaded) return;
+      final atMs = prefs.getInt(_kCacheAtKey);
+      setState(() {
+        _channels = parsed;
+        _listVersion = prefs.getString(_kCacheVersionKey);
+        _updateStatus = atMs == null
+            ? 'آخر قائمة محفوظة على الجهاز'
+            : 'آخر تحديث: ${_formatDateTime(DateTime.fromMillisecondsSinceEpoch(atMs))}';
+      });
+    } catch (_) {
+      // النسخة المدمجة تفضل شغالة.
+    }
+  }
+
+  Future<void> _refreshChannels({required bool manual}) async {
+    if (_updating) return;
+    if (mounted) setState(() => _updating = true);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final uri = Uri.parse(kRemoteChannelsUrl).replace(queryParameters: {
+        't': DateTime.now().millisecondsSinceEpoch.toString(),
+      });
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 20));
+      final parsed = _parseChannelList(body);
+      if (parsed == null) throw const FormatException('bad channel list');
+      final version = _parseVersion(body);
+      final now = DateTime.now();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kCacheJsonKey, body);
+      await prefs.setInt(_kCacheAtKey, now.millisecondsSinceEpoch);
+      if (version != null) {
+        await prefs.setString(_kCacheVersionKey, version);
+      } else {
+        await prefs.remove(_kCacheVersionKey);
+      }
+      if (!mounted) return;
+      setState(() {
+        _remoteLoaded = true;
+        _channels = parsed;
+        _listVersion = version;
+        _updateStatus = 'آخر تحديث: ${_formatDateTime(now)}';
+        if (!_categories.contains(_category)) _category = 'الكل';
+      });
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('اتحدثت القنوات ✅ ${parsed.length} قناة')),
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _updateStatus = _channels == kEmbeddedChannels
+            ? 'مفيش تحديث أونلاين دلوقتي • شغال بالقائمة المدمجة'
+            : 'مفيش تحديث أونلاين دلوقتي • شغال بآخر قائمة محفوظة';
+      });
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text(
+                  'التحديث ما وصلش، القائمة الحالية شغالة زي ما هي')),
+        );
+      }
+    } finally {
+      client.close(force: true);
+      if (mounted) setState(() => _updating = false);
+    }
   }
 
   Future<void> _loadFavorites() async {
@@ -211,7 +419,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   List<Channel> get _visible {
-    Iterable<Channel> list = kChannels;
+    Iterable<Channel> list = _channels;
     if (_category == 'شغالة الآن ▶️') {
       list = list.where((c) => c.playable);
     } else if (_category == 'المفضلة ⭐') {
@@ -261,7 +469,7 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final channels = _visible;
-    final playableCount = kChannels.where((c) => c.playable).length;
+    final playableCount = _channels.where((c) => c.playable).length;
     final width = MediaQuery.of(context).size.width;
     final columns = width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2));
     return Scaffold(
@@ -288,6 +496,20 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+        actions: [
+          IconButton(
+            tooltip: 'تحديث القنوات',
+            onPressed:
+                _updating ? null : () => _refreshChannels(manual: true),
+            icon: _updating
+                ? const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: Column(
         children: [
@@ -322,9 +544,9 @@ class _HomePageState extends State<HomePage> {
             child: ListView.builder(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: kCategories.length,
+              itemCount: _categories.length,
               itemBuilder: (context, i) {
-                final cat = kCategories[i];
+                final cat = _categories[i];
                 final selected = cat == _category;
                 return Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
@@ -344,10 +566,31 @@ class _HomePageState extends State<HomePage> {
                 const Icon(Icons.live_tv, size: 18, color: Color(0xFF22C55E)),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    '$playableCount قنوات شغالة بث رسمي مباشر من أصل ${kChannels.length} قناة • الباقي بتردده على نايل سات',
-                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '$playableCount قنوات شغالة بث رسمي مباشر من أصل ${_channels.length} قناة • الباقي بتردده على نايل سات',
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 13),
+                      ),
+                      Text(
+                        _updating
+                            ? 'بيحدّث القنوات أونلاين…'
+                            : '🔄 $_updateStatus'
+                                '${_listVersion == null ? '' : ' • نسخة القائمة: $_listVersion'}',
+                        style: const TextStyle(
+                            color: Colors.white54, fontSize: 12),
+                      ),
+                    ],
                   ),
+                ),
+                TextButton.icon(
+                  onPressed: _updating
+                      ? null
+                      : () => _refreshChannels(manual: true),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('تحديث'),
                 ),
               ],
             ),
