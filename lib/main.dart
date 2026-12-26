@@ -492,6 +492,8 @@ class _HomePageState extends State<HomePage> {
   List<Channel> _userChannels = <Channel>[];
   String? _userM3uSource;
   DateTime? _userM3uAt;
+  String? _userM3uName;
+  int _m3uListsCount = 0;
 
   @override
   void initState() {
@@ -715,18 +717,25 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _loadUserM3u() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final text = prefs.getString(_kUserM3uKey);
-      if (text == null || text.isEmpty || !mounted) return;
-      final parsed = parseM3u(text);
-      if (parsed.isEmpty) return;
-      final atMs = prefs.getInt(_kUserM3uAtKey);
+      final lists = await loadM3uLists();
+      final active = await activeM3uList();
+      if (!mounted) return;
       setState(() {
-        _userChannels = parsed;
-        _userM3uSource = prefs.getString(_kUserM3uSourceKey);
-        _userM3uAt = atMs == null
-            ? null
-            : DateTime.fromMillisecondsSinceEpoch(atMs);
+        _m3uListsCount = lists.length;
+        if (active == null) {
+          _userChannels = <Channel>[];
+          _userM3uSource = null;
+          _userM3uAt = null;
+          _userM3uName = null;
+          if (_category == kCatMyList) _category = 'شغالة الآن ▶️';
+        } else {
+          _userChannels = parseM3u(active.text);
+          _userM3uSource = active.source;
+          _userM3uName = active.name;
+          _userM3uAt = active.atMs > 0
+              ? DateTime.fromMillisecondsSinceEpoch(active.atMs)
+              : null;
+        }
       });
     } catch (_) {
       // القائمة الأصلية تفضل شغالة.
@@ -734,76 +743,30 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _openMyList() async {
-    final prefs0 = await SharedPreferences.getInstance();
-    final prefs0Url = prefs0.getString(_kUserM3uUrlKey);
-    if (!mounted) return;
-    final result = await Navigator.of(context).push<M3uImportResult>(
-      MaterialPageRoute(
-        builder: (_) => M3uImportPage(
-          currentCount: _userChannels.length,
-          currentSource: _userM3uSource,
-          currentAt: _userM3uAt == null
-              ? null
-              : _formatDateTime(_userM3uAt!),
-          currentUrl: prefs0Url,
-        ),
-      ),
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const M3uListsPage()),
     );
-    if (result == null || !mounted) return;
-    final prefs = await SharedPreferences.getInstance();
-    if (result.delete) {
-      await prefs.remove(_kUserM3uKey);
-      await prefs.remove(_kUserM3uSourceKey);
-      await prefs.remove(_kUserM3uAtKey);
-      await prefs.remove(_kUserM3uEpgKey);
-      await prefs.remove(_kUserM3uUrlKey);
-      if (!mounted) return;
+    if (!mounted) return;
+    await _loadUserM3u();
+    if (changed == true && _userChannels.isNotEmpty && mounted) {
       setState(() {
-        _userChannels = <Channel>[];
-        _userM3uSource = null;
-        _userM3uAt = null;
-        if (_category == kCatMyList) _category = 'شغالة الآن ▶️';
+        _category = kCatMyList;
+        _query = '';
+        _search.clear();
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('اتمسحت قائمتك M3U من الجهاز 🗑️')),
-      );
-      return;
     }
-    final now = DateTime.now();
-    await prefs.setString(_kUserM3uKey, result.rawText);
-    await prefs.setString(_kUserM3uSourceKey, result.source);
-    await prefs.setInt(_kUserM3uAtKey, now.millisecondsSinceEpoch);
-    await prefs.setString(_kUserM3uEpgKey, result.epgUrl);
-    await prefs.setString(_kUserM3uUrlKey, result.sourceUrl);
-    if (!mounted) return;
-    setState(() {
-      _userChannels = result.channels;
-      _userM3uSource = result.source;
-      _userM3uAt = now;
-      _category = kCatMyList;
-      _query = '';
-      _search.clear();
-    });
-    final hasExample = result.channels
-        .any((c) => (c.stream ?? '').contains('example.com'));
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(hasExample
-            ? 'اتضافت ${result.channels.length} قناة ✅ بس دي روابط وهمية تجريبية (example.com) مش هتشتغل، حط روابط اشتراكك الحقيقية مكانها'
-            : 'اتضافت قائمتك ✅ ${result.channels.where((c) => c.kind == 'live').length} قناة • ${result.channels.where((c) => c.kind == 'movie').length} فيلم • ${result.channels.where((c) => c.kind == 'series').length} مسلسل/حلقة'),
-        duration: const Duration(seconds: 6),
-      ),
-    );
   }
 
   void _open(Channel ch) {
     if (ch.playable) {
       // قائمة التنقل جوه المشغل: القنوات الشغالة الظاهرة دلوقتي بنفس ترتيبها،
       // عشان يقدر ينقل للقناة اللي قبلها/بعدها من غير ما يخرج للقائمة.
-      var queue = _visible.where((c) => c.playable && c.kind == ch.kind).toList();
-      if (!queue.contains(ch)) {
-        queue = _allChannels.where((c) => c.playable && c.kind == ch.kind).toList();
-      }
+      // كل قنوات نفس المصدر بمجموعاتها عشان لوحة Groups جوه المشغل.
+      var queue = _allChannels
+          .where((c) =>
+              c.playable && c.kind == ch.kind && c.isUser == ch.isUser)
+          .toList();
+      if (!queue.contains(ch)) queue = <Channel>[ch];
       final idx = queue.indexOf(ch);
       final playlist = queue.map(Playable.fromChannel).toList();
       Navigator.of(context).push(
@@ -880,7 +843,7 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.satellite_alt),
           ),
           IconButton(
-            tooltip: 'قائمتي M3U',
+            tooltip: 'قوائم M3U بتاعتي',
             onPressed: _openMyList,
             icon: const Icon(Icons.folder_open),
           ),
@@ -1001,8 +964,9 @@ class _HomePageState extends State<HomePage> {
                     onPressed: _openMyList,
                     icon: const Icon(Icons.folder_open),
                     label: Text(_userChannels.isEmpty
-                        ? 'قائمتي M3U 📂 ضيف قائمتك'
-                        : 'قائمتي M3U 📂 ${_userChannels.length} قناة'),
+                        ? 'قوائم M3U 📂 ضيف قائمتك'
+                        : '📂 ${_userM3uName ?? 'قائمتي'} • ${_userChannels.length}'
+                            '${_m3uListsCount > 1 ? ' • $_m3uListsCount قوائم' : ''}'),
                   ),
                 ),
               ],
@@ -1191,6 +1155,13 @@ class _PlayerPageState extends State<PlayerPage>
   DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
   bool _resumed = false;
+  // لوحة Groups الجانبية فوق القناة الشغالة (زي برامج IPTV).
+  bool _panelOpen = false;
+  String? _panelGroup; // null = قائمة المجموعات
+  String _panelQuery = '';
+  final TextEditingController _panelSearch = TextEditingController();
+  final ScrollController _panelScroll = ScrollController();
+  Timer? _clockTimer;
 
   Playable get _p => _current;
   List<Playable> get _queue => widget.playable.playlist;
@@ -1214,6 +1185,9 @@ class _PlayerPageState extends State<PlayerPage>
       DeviceOrientation.portraitUp,
     ]);
     _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _watch());
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && (_panelOpen || _showControls)) setState(() {});
+    });
     _start(_p.url);
     _loadVariants();
   }
@@ -1489,9 +1463,15 @@ class _PlayerPageState extends State<PlayerPage>
   /// التنقل للقناة اللي قبلها/بعدها من جوه المشغل من غير خروج للقائمة.
   void _switchChannel(int delta) {
     if (!_hasQueue) return;
+    var next = (_index + delta) % _queue.length;
+    if (next < 0) next += _queue.length;
+    _switchToIndex(next);
+  }
+
+  void _switchToIndex(int i) {
+    if (i < 0 || i >= _queue.length) return;
     _saveResume();
-    _index = (_index + delta) % _queue.length;
-    if (_index < 0) _index += _queue.length;
+    _index = i;
     _current = _queue[_index];
     _variants = <HlsVariant>[];
     _qualityLabel = 'تلقائي (أعلى جودة)';
@@ -1502,7 +1482,70 @@ class _PlayerPageState extends State<PlayerPage>
     _showToast('${_index + 1} • ${_p.name} 📺');
     _start(_p.url);
     _loadVariants();
+    if (!_panelOpen) _armHide();
+  }
+
+  String get _clockText {
+    final n = DateTime.now();
+    return '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
+  }
+
+  void _openPanel() {
+    if (!_p.isLive || !_hasQueue) return;
+    _hideTimer?.cancel();
+    setState(() {
+      _panelOpen = true;
+      _panelGroup = null; // تبدأ بالمجموعات زي الصورة
+      _panelQuery = '';
+      _panelSearch.clear();
+      _showControls = true;
+    });
+    _scrollPanelToCurrent();
+  }
+
+  void _closePanel() {
+    setState(() => _panelOpen = false);
     _armHide();
+  }
+
+  void _scrollPanelToCurrent() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_panelScroll.hasClients) return;
+      final entries = _panelEntries();
+      final pos = entries.indexWhere((e) => e.$1 == _index);
+      if (pos < 0) return;
+      final target = (pos * 56.0 - 160).clamp(
+          0.0, _panelScroll.position.maxScrollExtent);
+      _panelScroll.jumpTo(target);
+    });
+  }
+
+  /// مجموعات القنوات بترتيب ظهورها وعدد كل مجموعة.
+  List<(String, int)> _panelGroups() {
+    final counts = <String, int>{};
+    for (final q in _queue) {
+      final g = q.group.isEmpty ? 'قنوات' : q.group;
+      counts[g] = (counts[g] ?? 0) + 1;
+    }
+    return counts.entries.map((e) => (e.key, e.value)).toList();
+  }
+
+  /// قنوات اللوحة الحالية: (ترتيبها في القائمة الكلية، القناة).
+  List<(int, Playable)> _panelEntries() {
+    final q = _panelQuery.trim().toLowerCase();
+    final out = <(int, Playable)>[];
+    for (var i = 0; i < _queue.length; i++) {
+      final item = _queue[i];
+      final g = item.group.isEmpty ? 'قنوات' : item.group;
+      if (q.isNotEmpty) {
+        if (!item.name.toLowerCase().contains(q)) continue;
+      } else if (_panelGroup != null && g != _panelGroup) {
+        continue;
+      }
+      out.add((i, item));
+      if (out.length >= 2000) break;
+    }
+    return out;
   }
 
   void _saveResume() {
@@ -1736,6 +1779,9 @@ class _PlayerPageState extends State<PlayerPage>
     _session++;
     _hideTimer?.cancel();
     _watchdog?.cancel();
+    _clockTimer?.cancel();
+    _panelSearch.dispose();
+    _panelScroll.dispose();
     _toastTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     WakelockPlus.disable().catchError((_) {});
@@ -1767,6 +1813,33 @@ class _PlayerPageState extends State<PlayerPage>
         onKeyEvent: (node, event) {
           if (event is! KeyDownEvent) return KeyEventResult.ignored;
           final key = event.logicalKey;
+          if (_panelOpen) {
+            // اللوحة مفتوحة: الأسهم للتنقل فيها وEnter للاختيار،
+            // وEsc/رجوع يقفلها من غير ما يخرج من القناة.
+            if (key == LogicalKeyboardKey.escape ||
+                key == LogicalKeyboardKey.goBack ||
+                key == LogicalKeyboardKey.browserBack) {
+              _closePanel();
+              return KeyEventResult.handled;
+            }
+            if (key == LogicalKeyboardKey.channelUp) {
+              _switchChannel(1);
+              return KeyEventResult.handled;
+            }
+            if (key == LogicalKeyboardKey.channelDown) {
+              _switchChannel(-1);
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          }
+          if (_p.isLive &&
+              _hasQueue &&
+              (key == LogicalKeyboardKey.keyL ||
+                  key == LogicalKeyboardKey.contextMenu ||
+                  key == LogicalKeyboardKey.tvContentsMenu)) {
+            _openPanel();
+            return KeyEventResult.handled;
+          }
           if (key == LogicalKeyboardKey.arrowUp ||
               key == LogicalKeyboardKey.channelUp ||
               key == LogicalKeyboardKey.arrowRight) {
@@ -1980,6 +2053,17 @@ class _PlayerPageState extends State<PlayerPage>
                           ],
                         ),
                       ),
+                      if (_p.isLive && _hasQueue)
+                        IconButton.filledTonal(
+                          tooltip: 'المجموعات والقنوات (L)',
+                          icon: const Icon(Icons.format_list_bulleted),
+                          onPressed: _openPanel,
+                        ),
+                      const SizedBox(width: 8),
+                      Text(_clockText,
+                          style: const TextStyle(
+                              fontSize: 20, fontWeight: FontWeight.w800)),
+                      const SizedBox(width: 8),
                       if (_p.isLive)
                         const Chip(
                           label: Text('LIVE 🔴'),
@@ -2094,6 +2178,15 @@ class _PlayerPageState extends State<PlayerPage>
                               onPressed: () => _seekBy(10),
                             ),
                           SizedBox(width: controlGap),
+                          if (_p.isLive && _hasQueue) ...[
+                            IconButton.filledTonal(
+                              iconSize: compactControls ? 20 : 24,
+                              tooltip: 'المجموعات والقنوات',
+                              icon: const Icon(Icons.format_list_bulleted),
+                              onPressed: _openPanel,
+                            ),
+                            SizedBox(width: controlGap),
+                          ],
                           IconButton.filledTonal(
                             iconSize: compactControls ? 20 : 24,
                             tooltip: 'إعادة تحميل',
@@ -2156,6 +2249,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
+            _buildPanel(context),
           ],
         ),
         ),
@@ -2163,6 +2257,246 @@ class _PlayerPageState extends State<PlayerPage>
       ),
     );
   }
+  /// لوحة Groups الجانبية المنزلقة فوق القناة الشغالة، زي الصورة:
+  /// مجموعات بعدد قنواتها، وقنوات المجموعة في نفس اللوحة، وبحث وساعة.
+  /// اختيار قناة يبدّل البث واللوحة تفضل مفتوحة لحد ما يقفلها بنفسه.
+  Widget _buildPanel(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final panelWidth = mq.size.width < 520
+        ? mq.size.width * 0.88
+        : (mq.size.width < 900 ? 400.0 : 440.0);
+    final searching = _panelQuery.trim().isNotEmpty;
+    final showGroups = _panelGroup == null && !searching;
+    final groups = _panelGroups();
+    final entries = showGroups ? const <(int, Playable)>[] : _panelEntries();
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOut,
+      top: 0,
+      bottom: 0,
+      left: _panelOpen ? 0 : -panelWidth - 24,
+      width: panelWidth,
+      child: GestureDetector(
+        onTap: () {},
+        onHorizontalDragEnd: (_) {},
+        onDoubleTapDown: (_) {},
+        child: Material(
+          color: const Color(0xE6082F3D),
+          elevation: 18,
+          child: SafeArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 8, 4),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.format_list_bulleted,
+                          color: Color(0xFF22D3EE)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          showGroups
+                              ? 'Groups • المجموعات'
+                              : (searching
+                                  ? 'نتائج البحث 🔎'
+                                  : (_panelGroup ?? 'القنوات')),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w900),
+                        ),
+                      ),
+                      Text(_clockText,
+                          style: const TextStyle(
+                              fontSize: 20, fontWeight: FontWeight.w800)),
+                      IconButton(
+                        tooltip: 'اقفل اللوحة',
+                        icon: const Icon(Icons.close),
+                        onPressed: _closePanel,
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                  child: TextField(
+                    controller: _panelSearch,
+                    onChanged: (v) => setState(() => _panelQuery = v),
+                    decoration: InputDecoration(
+                      hintText: 'دوّر على قناة…',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: searching
+                          ? IconButton(
+                              icon: const Icon(Icons.clear),
+                              onPressed: () {
+                                _panelSearch.clear();
+                                setState(() => _panelQuery = '');
+                              },
+                            )
+                          : null,
+                      isDense: true,
+                      filled: true,
+                      fillColor: Colors.white10,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+                if (!showGroups)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: TextButton.icon(
+                        onPressed: () => setState(() {
+                          _panelGroup = null;
+                          _panelQuery = '';
+                          _panelSearch.clear();
+                        }),
+                        icon: const Icon(Icons.arrow_back),
+                        label: const Text('Groups • كل المجموعات'),
+                      ),
+                    ),
+                  ),
+                Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 14),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.white10,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '▶ ${_p.name}'
+                    '${_p.group.isEmpty ? '' : ' • ${_p.group}'}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: Color(0xFF22D3EE),
+                        fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: showGroups
+                      ? ListView.builder(
+                          controller: _panelScroll,
+                          itemExtent: 56,
+                          itemCount: groups.length,
+                          itemBuilder: (context, i) {
+                            final (name, count) = groups[i];
+                            final current =
+                                name == (_p.group.isEmpty ? 'قنوات' : _p.group);
+                            return ListTile(
+                              autofocus: current,
+                              selected: current,
+                              selectedTileColor: const Color(0xFF0E7490),
+                              leading: Icon(
+                                  current
+                                      ? Icons.play_arrow
+                                      : Icons.folder_outlined,
+                                  color: current
+                                      ? Colors.white
+                                      : const Color(0xFF22D3EE)),
+                              title: Text('$name - ($count)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontWeight: current
+                                          ? FontWeight.w900
+                                          : FontWeight.w600)),
+                              trailing:
+                                  const Icon(Icons.chevron_left, size: 20),
+                              onTap: () {
+                                setState(() => _panelGroup = name);
+                                _scrollPanelToCurrent();
+                              },
+                            );
+                          },
+                        )
+                      : entries.isEmpty
+                          ? const Center(
+                              child: Text('مفيش قنوات مطابقة',
+                                  style: TextStyle(color: Colors.white60)))
+                          : ListView.builder(
+                              controller: _panelScroll,
+                              itemExtent: 56,
+                              itemCount: entries.length,
+                              itemBuilder: (context, i) {
+                                final (idx, item) = entries[i];
+                                final current = idx == _index;
+                                return ListTile(
+                                  autofocus: current,
+                                  selected: current,
+                                  selectedTileColor: const Color(0xFF0E7490),
+                                  leading: SizedBox(
+                                    width: 52,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (current)
+                                          const Icon(Icons.play_arrow,
+                                              size: 20),
+                                        Expanded(
+                                          child: Text('${idx + 1}',
+                                              style: const TextStyle(
+                                                  color: Colors.white54,
+                                                  fontSize: 12)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  title: Text(item.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontWeight: current
+                                              ? FontWeight.w900
+                                              : FontWeight.w600)),
+                                  subtitle: searching && item.group.isNotEmpty
+                                      ? Text(item.group,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: Colors.white54,
+                                              fontSize: 11))
+                                      : null,
+                                  trailing: item.poster == null ||
+                                          item.poster!.isEmpty
+                                      ? const Icon(Icons.live_tv,
+                                          color: Colors.white38)
+                                      : ClipRRect(
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                          child: Image.network(
+                                            item.poster!,
+                                            width: 44,
+                                            height: 34,
+                                            fit: BoxFit.contain,
+                                            cacheWidth: 120,
+                                            errorBuilder: (_, __, ___) =>
+                                                const Icon(Icons.live_tv,
+                                                    color: Colors.white38),
+                                          ),
+                                        ),
+                                  onTap: () {
+                                    if (!current) _switchToIndex(idx);
+                                  },
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
 }
 
 
@@ -2173,6 +2507,7 @@ class M3uImportResult {
   final bool delete;
   final String epgUrl;
   final String sourceUrl;
+  final String name;
   const M3uImportResult({
     required this.channels,
     required this.rawText,
@@ -2180,6 +2515,7 @@ class M3uImportResult {
     this.delete = false,
     this.epgUrl = '',
     this.sourceUrl = '',
+    this.name = '',
   });
 }
 
@@ -2190,12 +2526,14 @@ class M3uImportPage extends StatefulWidget {
   final String? currentSource;
   final String? currentAt;
   final String? currentUrl;
+  final String initialName;
   const M3uImportPage({
     super.key,
     required this.currentCount,
     this.currentSource,
     this.currentAt,
     this.currentUrl,
+    this.initialName = '',
   });
   @override
   State<M3uImportPage> createState() => _M3uImportPageState();
@@ -2204,6 +2542,13 @@ class M3uImportPage extends StatefulWidget {
 class _M3uImportPageState extends State<M3uImportPage> {
   final TextEditingController _url = TextEditingController();
   final TextEditingController _paste = TextEditingController();
+  final TextEditingController _name = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _name.text = widget.initialName;
+  }
   bool _loading = false;
   String? _error;
 
@@ -2211,6 +2556,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
   void dispose() {
     _url.dispose();
     _paste.dispose();
+    _name.dispose();
     super.dispose();
   }
 
@@ -2232,6 +2578,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
         source: source,
         epgUrl: parsed.epgUrl,
         sourceUrl: sourceUrl,
+        name: _name.text.trim(),
       ),
     );
   }
@@ -2362,7 +2709,9 @@ class _M3uImportPageState extends State<M3uImportPage> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
-        title: const Text('قائمتي M3U 📂'),
+        title: Text(widget.initialName.isEmpty
+            ? 'قائمة M3U جديدة 📂'
+            : 'تعديل ${widget.initialName} 📂'),
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -2378,11 +2727,12 @@ class _M3uImportPageState extends State<M3uImportPage> {
               child: ListTile(
                 leading: const Icon(Icons.folder_open,
                     color: Color(0xFF22C55E)),
-                title: Text('قائمتك الحالية: ${widget.currentCount} قناة'),
+                title: Text(
+                    '${widget.initialName.isEmpty ? 'قائمتك الحالية' : widget.initialName}: ${widget.currentCount} قناة'),
                 subtitle: Text(
                   '${widget.currentSource ?? ''}'
                   '${widget.currentAt == null ? '' : ' • اتضافت ${widget.currentAt}'}'
-                  '\nأي استيراد جديد هيستبدلها.',
+                  '\nأي استيراد جديد هيستبدل محتوى القائمة دي بس.',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -2416,6 +2766,20 @@ class _M3uImportPageState extends State<M3uImportPage> {
               ),
             ),
           ],
+          const SizedBox(height: 20),
+          TextField(
+            controller: _name,
+            decoration: InputDecoration(
+              labelText: 'اسم القائمة (زي: اشتراك البيت)',
+              prefixIcon: const Icon(Icons.label_outline),
+              filled: true,
+              fillColor: const Color(0xFF16213A),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
           const SizedBox(height: 20),
           const Text('١) رابط ملف M3U بتاع اشتراكك',
               style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
@@ -2492,6 +2856,281 @@ class _M3uImportPageState extends State<M3uImportPage> {
 }
 
 
+/// إدارة قوائم M3U المتعددة: تبديل وتعديل وحذف وإضافة، كل قائمة باسمها.
+/// بترجع true لو حصل أي تغيير عشان الشاشة اللي فتحتها تحدّث نفسها.
+class M3uListsPage extends StatefulWidget {
+  const M3uListsPage({super.key});
+  @override
+  State<M3uListsPage> createState() => _M3uListsPageState();
+}
+
+class _M3uListsPageState extends State<M3uListsPage> {
+  List<M3uListEntry> _lists = <M3uListEntry>[];
+  String? _activeId;
+  bool _loading = true;
+  bool _changed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final lists = await loadM3uLists();
+    final activeId = await activeM3uListId();
+    if (!mounted) return;
+    setState(() {
+      _lists = lists;
+      _activeId = activeId ??
+          (lists.isEmpty ? null : lists.first.id);
+      _loading = false;
+    });
+  }
+
+  String _fmtAt(int ms) {
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}/${two(dt.month)}/${two(dt.day)}';
+  }
+
+  Future<void> _activate(M3uListEntry entry) async {
+    await saveM3uLists(_lists, entry.id);
+    if (!mounted) return;
+    setState(() {
+      _activeId = entry.id;
+      _changed = true;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('القائمة الشغالة دلوقتي: ${entry.name} ✅')),
+    );
+  }
+
+  Future<void> _addOrEdit([M3uListEntry? existing]) async {
+    final result = await Navigator.of(context).push<M3uImportResult>(
+      MaterialPageRoute(
+        builder: (_) => M3uImportPage(
+          currentCount:
+              existing == null ? 0 : existing.channelCount,
+          currentSource: existing?.source,
+          currentAt: existing == null ? null : _fmtAt(existing.atMs),
+          currentUrl: existing?.sourceUrl,
+          initialName: existing?.name ?? '',
+        ),
+      ),
+    );
+    if (result == null || !mounted) return;
+    if (result.delete) {
+      if (existing != null) await _delete(existing, confirm: false);
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final entry = M3uListEntry(
+      id: existing?.id ?? _newEntryId(),
+      name: result.name.isNotEmpty
+          ? result.name
+          : (existing?.name ?? 'قائمتي ${_lists.length + 1}'),
+      text: result.rawText,
+      source: result.source,
+      atMs: now,
+      epgUrl: result.epgUrl,
+      sourceUrl: result.sourceUrl,
+      count: result.channels.length,
+    );
+    final lists = <M3uListEntry>[
+      for (final e in _lists)
+        if (e.id != entry.id) e,
+      entry,
+    ];
+    // القائمة الجديدة/المعدلة بتبقى هي الشغالة على طول.
+    await saveM3uLists(lists, entry.id);
+    if (!mounted) return;
+    setState(() {
+      _lists = lists;
+      _activeId = entry.id;
+      _changed = true;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+          content: Text(
+              'اتحفظت ${entry.name} ✅ ${result.channels.length} قناة/محتوى')),
+    );
+  }
+
+  Future<void> _rename(M3uListEntry entry) async {
+    final ctl = TextEditingController(text: entry.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('اسم القائمة ✏️'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'اسم القائمة'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: const Text('احفظ')),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty || !mounted) return;
+    final lists = _lists
+        .map((e) => e.id == entry.id
+            ? M3uListEntry(
+                id: e.id, name: name, text: e.text, source: e.source,
+                atMs: e.atMs, epgUrl: e.epgUrl, sourceUrl: e.sourceUrl,
+                count: e.count)
+            : e)
+        .toList();
+    await saveM3uLists(lists, _activeId);
+    if (!mounted) return;
+    setState(() {
+      _lists = lists;
+      _changed = true;
+    });
+  }
+
+  Future<void> _delete(M3uListEntry entry, {bool confirm = true}) async {
+    if (confirm) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('حذف ${entry.name}؟'),
+          content: const Text(
+              'هيتمسح محتوى القائمة دي من الجهاز بس. باقي القوائم مش هتتأثر.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('لأ')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('امسح')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    final lists = _lists.where((e) => e.id != entry.id).toList();
+    final activeId = _activeId == entry.id
+        ? (lists.isEmpty ? null : lists.first.id)
+        : _activeId;
+    await saveM3uLists(lists, activeId);
+    if (!mounted) return;
+    setState(() {
+      _lists = lists;
+      _activeId = activeId;
+      _changed = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.of(context).pop(_changed);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: const Color(0xFF0B1220),
+          title: const Text('قوائم M3U بتاعتي 📂'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () => Navigator.of(context).pop(_changed),
+          ),
+        ),
+        floatingActionButton: FloatingActionButton.extended(
+          onPressed: () => _addOrEdit(),
+          icon: const Icon(Icons.add),
+          label: const Text('قائمة جديدة'),
+        ),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _lists.isEmpty
+                ? const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Text(
+                        'لسه مفيش قوائم M3U 📂\nدوس «قائمة جديدة» وضيف قائمة اشتراكك، وتقدر تضيف كذا قائمة بأسماء مختلفة وتبدّل بينهم.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white70, height: 1.6),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 96),
+                    itemCount: _lists.length,
+                    itemBuilder: (context, i) {
+                      final e = _lists[i];
+                      final active = e.id == _activeId;
+                      return Card(
+                        color: active
+                            ? const Color(0xFF14532D)
+                            : const Color(0xFF16213A),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          side: BorderSide(
+                              color: active
+                                  ? const Color(0xFF22C55E)
+                                  : Colors.white12),
+                        ),
+                        child: ListTile(
+                          leading: Icon(
+                              active
+                                  ? Icons.check_circle
+                                  : Icons.folder_open,
+                              color: const Color(0xFF22C55E),
+                              size: 30),
+                          title: Text(e.name,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w900)),
+                          subtitle: Text(
+                            '${active ? 'شغالة دلوقتي ✅ • ' : ''}'
+                            '${e.channelCount} قناة/محتوى'
+                            '${e.source.isEmpty ? '' : ' • ${e.source}'}'
+                            '${e.atMs > 0 ? ' • ${_fmtAt(e.atMs)}' : ''}',
+                          ),
+                          trailing: PopupMenuButton<String>(
+                            tooltip: 'خيارات القائمة',
+                            onSelected: (v) {
+                              if (v == 'activate') _activate(e);
+                              if (v == 'edit') _addOrEdit(e);
+                              if (v == 'rename') _rename(e);
+                              if (v == 'delete') _delete(e);
+                            },
+                            itemBuilder: (_) => <PopupMenuEntry<String>>[
+                              if (!active)
+                                const PopupMenuItem<String>(
+                                    value: 'activate',
+                                    child: Text('▶️ شغّل القائمة دي')),
+                              const PopupMenuItem<String>(
+                                  value: 'edit',
+                                  child: Text('🔄 تعديل/تحديث المحتوى')),
+                              const PopupMenuItem<String>(
+                                  value: 'rename',
+                                  child: Text('✏️ تغيير الاسم')),
+                              const PopupMenuItem<String>(
+                                  value: 'delete',
+                                  child: Text('🗑️ حذف القائمة')),
+                            ],
+                          ),
+                          onTap: active ? null : () => _activate(e),
+                        ),
+                      );
+                    },
+                  ),
+      ),
+    );
+  }
+}
+
+
 // ============================================================
 // IPTV باشتراك المستخدم نفسه (Xtream Codes) + مركز ميديا
 // مفيش أي سيرفر أو حساب جاهز في الكود. المستخدم يدخل بيانات
@@ -2519,6 +3158,7 @@ class Playable {
   final List<Playable> playlist;
   final int index;
   final Map<String, String> headers;
+  final String group; // مجموعة القناة للوحة الجانبية Groups
   const Playable({
     required this.name,
     required this.url,
@@ -2529,6 +3169,7 @@ class Playable {
     this.playlist = const <Playable>[],
     this.index = 0,
     this.headers = const <String, String>{},
+    this.group = '',
   });
   bool get isFile => url.startsWith('/') || url.startsWith('file://');
   String get filePath => url.startsWith('file://') ? url.substring(7) : url;
@@ -2551,6 +3192,7 @@ class Playable {
         playlist: playlist,
         index: index,
         headers: ch.headers,
+        group: ch.category,
       );
 }
 
@@ -2629,6 +3271,215 @@ class XtreamCreds {
   }
 }
 
+// ---------- حسابات Xtream وقوائم M3U متعددة (على الجهاز بس) ----------
+const String _kXtAccountsKey = 'xt_accounts_v2';
+const String _kXtActiveAccountKey = 'xt_active_account';
+const String _kM3uListsKey = 'm3u_lists_v2';
+const String _kM3uActiveListKey = 'm3u_active_list';
+
+String _newEntryId() =>
+    DateTime.now().microsecondsSinceEpoch.toString();
+
+class XtreamAccount {
+  final String id;
+  final String name;
+  final String server;
+  final String user;
+  final String pass;
+  final String? expiry;
+  const XtreamAccount({
+    required this.id,
+    required this.name,
+    required this.server,
+    required this.user,
+    required this.pass,
+    this.expiry,
+  });
+  XtreamCreds get creds => XtreamCreds(server, user, pass);
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id, 'name': name, 'server': server,
+        'user': user, 'pass': pass, 'expiry': expiry,
+      };
+  static XtreamAccount? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final server = (raw['server'] ?? '').toString();
+    final user = (raw['user'] ?? '').toString();
+    final pass = (raw['pass'] ?? '').toString();
+    if (server.isEmpty || user.isEmpty || pass.isEmpty) return null;
+    return XtreamAccount(
+      id: (raw['id'] ?? _newEntryId()).toString(),
+      name: (raw['name'] ?? 'حسابي').toString(),
+      server: server, user: user, pass: pass,
+      expiry: raw['expiry']?.toString(),
+    );
+  }
+}
+
+/// كل حسابات Xtream المحفوظة. الحساب القديم الوحيد بيترحّل تلقائيًا
+/// أول مرة من غير ما المستخدم يعيد إدخاله.
+Future<List<XtreamAccount>> loadXtreamAccounts() async {
+  final prefs = await SharedPreferences.getInstance();
+  final raw = prefs.getString(_kXtAccountsKey);
+  if (raw != null && raw.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .map(XtreamAccount.fromJson)
+            .whereType<XtreamAccount>()
+            .toList();
+      }
+    } catch (_) {}
+  }
+  final server = prefs.getString(_kXtServerKey) ?? '';
+  final user = prefs.getString(_kXtUserKey) ?? '';
+  final pass = prefs.getString(_kXtPassKey) ?? '';
+  if (server.isEmpty || user.isEmpty || pass.isEmpty) {
+    return <XtreamAccount>[];
+  }
+  final migrated = XtreamAccount(
+      id: _newEntryId(), name: 'حسابي ١',
+      server: server, user: user, pass: pass);
+  await saveXtreamAccounts(<XtreamAccount>[migrated], migrated.id);
+  return <XtreamAccount>[migrated];
+}
+
+Future<String?> activeXtreamAccountId() async {
+  final prefs = await SharedPreferences.getInstance();
+  return prefs.getString(_kXtActiveAccountKey);
+}
+
+Future<void> saveXtreamAccounts(
+    List<XtreamAccount> accounts, String? activeId) async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString(
+      _kXtAccountsKey, jsonEncode(accounts.map((a) => a.toJson()).toList()));
+  XtreamAccount? active;
+  for (final a in accounts) {
+    if (a.id == activeId) active = a;
+  }
+  active ??= accounts.isEmpty ? null : accounts.first;
+  if (active == null) {
+    await prefs.remove(_kXtActiveAccountKey);
+    await prefs.remove(_kXtServerKey);
+    await prefs.remove(_kXtUserKey);
+    await prefs.remove(_kXtPassKey);
+  } else {
+    await prefs.setString(_kXtActiveAccountKey, active.id);
+    // مراية للمفاتيح القديمة عشان أي كود قديم يفضل شغال.
+    await prefs.setString(_kXtServerKey, active.server);
+    await prefs.setString(_kXtUserKey, active.user);
+    await prefs.setString(_kXtPassKey, active.pass);
+  }
+}
+
+class M3uListEntry {
+  final String id;
+  final String name;
+  final String text;
+  final String source;
+  final int atMs;
+  final String epgUrl;
+  final String sourceUrl;
+  final int count;
+  const M3uListEntry({
+    required this.id,
+    required this.name,
+    required this.text,
+    required this.source,
+    required this.atMs,
+    this.epgUrl = '',
+    this.sourceUrl = '',
+    this.count = 0,
+  });
+  int get channelCount => count > 0 ? count : parseM3u(text).length;
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id, 'name': name, 'text': text, 'source': source,
+        'atMs': atMs, 'epgUrl': epgUrl, 'sourceUrl': sourceUrl,
+        'count': channelCount,
+      };
+  static M3uListEntry? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final text = (raw['text'] ?? '').toString();
+    if (text.isEmpty) return null;
+    return M3uListEntry(
+      id: (raw['id'] ?? _newEntryId()).toString(),
+      name: (raw['name'] ?? 'قائمتي').toString(),
+      text: text,
+      source: (raw['source'] ?? '').toString(),
+      atMs: (raw['atMs'] as num?)?.toInt() ?? 0,
+      epgUrl: (raw['epgUrl'] ?? '').toString(),
+      sourceUrl: (raw['sourceUrl'] ?? '').toString(),
+      count: (raw['count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// كل قوائم M3U المحفوظة بأسمائها. القائمة القديمة الوحيدة بتترحّل
+/// تلقائيًا أول مرة من غير ما المستخدم يعيد إدخالها.
+Future<List<M3uListEntry>> loadM3uLists() async {
+  final prefs = await SharedPreferences.getInstance();
+  final raw = prefs.getString(_kM3uListsKey);
+  if (raw != null && raw.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .map(M3uListEntry.fromJson)
+            .whereType<M3uListEntry>()
+            .toList();
+      }
+    } catch (_) {}
+  }
+  final text = prefs.getString(_kUserM3uKey) ?? '';
+  if (text.isEmpty) return <M3uListEntry>[];
+  final migrated = M3uListEntry(
+    id: _newEntryId(),
+    name: 'قائمتي ١',
+    text: text,
+    source: prefs.getString(_kUserM3uSourceKey) ?? '',
+    atMs: prefs.getInt(_kUserM3uAtKey) ?? 0,
+    epgUrl: prefs.getString(_kUserM3uEpgKey) ?? '',
+    sourceUrl: prefs.getString(_kUserM3uUrlKey) ?? '',
+    count: parseM3u(text).length,
+  );
+  await saveM3uLists(<M3uListEntry>[migrated], migrated.id);
+  return <M3uListEntry>[migrated];
+}
+
+Future<String?> activeM3uListId() async {
+  final prefs = await SharedPreferences.getInstance();
+  return prefs.getString(_kM3uActiveListKey);
+}
+
+Future<M3uListEntry?> activeM3uList() async {
+  final lists = await loadM3uLists();
+  if (lists.isEmpty) return null;
+  final id = await activeM3uListId();
+  for (final e in lists) {
+    if (e.id == id) return e;
+  }
+  return lists.first;
+}
+
+Future<void> saveM3uLists(List<M3uListEntry> lists, String? activeId) async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString(
+      _kM3uListsKey, jsonEncode(lists.map((e) => e.toJson()).toList()));
+  M3uListEntry? active;
+  for (final e in lists) {
+    if (e.id == activeId) active = e;
+  }
+  active ??= lists.isEmpty ? null : lists.first;
+  if (active == null) {
+    await prefs.remove(_kM3uActiveListKey);
+  } else {
+    await prefs.setString(_kM3uActiveListKey, active.id);
+  }
+  // النص الكبير بقى في القوائم المتعددة بس، عشان ما يتخزنش مرتين.
+  await prefs.remove(_kUserM3uKey);
+}
+
 class XtreamCategory {
   final String id;
   final String name;
@@ -2648,6 +3499,7 @@ class XtreamItem {
   final String directUrl; // للحلقات وروابط الميديا المباشرة وM3U
   final String epgId; // tvg-id من M3U لدليل البرامج
   final Map<String, String> headers;
+  final String groupName;
   const XtreamItem({
     required this.id,
     required this.name,
@@ -2661,6 +3513,7 @@ class XtreamItem {
     this.directUrl = '',
     this.epgId = '',
     this.headers = const <String, String>{},
+    this.groupName = '',
   });
   String get favKey => '$type|$id|$name';
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -2676,6 +3529,7 @@ class XtreamItem {
         'directUrl': directUrl,
         'epgId': epgId,
         'headers': headers,
+        'groupName': groupName,
       };
   static XtreamItem fromJson(Map<String, dynamic> m) => XtreamItem(
         id: (m['id'] ?? '').toString(),
@@ -2693,6 +3547,16 @@ class XtreamItem {
             ? (m['headers'] as Map).map(
                 (k, v) => MapEntry(k.toString(), v.toString()))
             : const <String, String>{},
+        groupName: (m['groupName'] ?? '').toString(),
+      );
+}
+
+extension XtreamItemGroup on XtreamItem {
+  XtreamItem withGroup(String g) => XtreamItem(
+        id: id, name: name, image: image, categoryId: categoryId,
+        type: type, ext: ext, rating: rating, plot: plot,
+        duration: duration, directUrl: directUrl, epgId: epgId,
+        headers: headers, groupName: g,
       );
 }
 
@@ -2725,8 +3589,8 @@ class EpgEntry {
 Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
     String type) async {
   try {
-    final prefs = await SharedPreferences.getInstance();
-    final text = prefs.getString(_kUserM3uKey) ?? '';
+    final active = await activeM3uList();
+    final text = active?.text ?? '';
     if (text.isEmpty) return (<XtreamCategory>[], <XtreamItem>[]);
     final channels = parseM3u(text).where((c) => c.kind == type).toList();
     final cats = <String, XtreamCategory>{};
@@ -2744,6 +3608,7 @@ Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
         directUrl: c.stream ?? '',
         epgId: c.tvgId,
         headers: c.headers,
+        groupName: c.category,
       ));
     }
     return (cats.values.toList(), items);
@@ -2759,8 +3624,8 @@ final Map<String, Future<String>> _xmltvCache = <String, Future<String>>{};
 Future<List<EpgEntry>> m3uEpg(String tvgId) async {
   if (tvgId.isEmpty) return <EpgEntry>[];
   try {
-    final prefs = await SharedPreferences.getInstance();
-    final url = prefs.getString(_kUserM3uEpgKey) ?? '';
+    final active = await activeM3uList();
+    final url = active?.epgUrl ?? '';
     if (url.isEmpty) return <EpgEntry>[];
     final body = await _xmltvCache.putIfAbsent(url, () async {
       final client = HttpClient()
@@ -3100,7 +3965,13 @@ class _IptvPageState extends State<IptvPage> {
   String _liveCategoryHint = '';
   bool _hasM3u = false;
   bool _showLogin = false;
+  List<XtreamAccount> _accounts = <XtreamAccount>[];
+  XtreamAccount? _activeAccount;
+  XtreamAccount? _editingAccount;
+  String _m3uActiveId = '';
+  int _revision = 0;
 
+  final TextEditingController _nameCtl = TextEditingController();
   final TextEditingController _serverCtl = TextEditingController();
   final TextEditingController _userCtl = TextEditingController();
   final TextEditingController _passCtl = TextEditingController();
@@ -3116,6 +3987,7 @@ class _IptvPageState extends State<IptvPage> {
 
   @override
   void dispose() {
+    _nameCtl.dispose();
     _serverCtl.dispose();
     _userCtl.dispose();
     _passCtl.dispose();
@@ -3124,22 +3996,42 @@ class _IptvPageState extends State<IptvPage> {
 
   Future<void> _loadSaved() async {
     final prefs = await SharedPreferences.getInstance();
-    final server = prefs.getString(_kXtServerKey) ?? '';
-    final user = prefs.getString(_kXtUserKey) ?? '';
-    final pass = prefs.getString(_kXtPassKey) ?? '';
+    final accounts = await loadXtreamAccounts();
+    final activeId = await activeXtreamAccountId();
+    final m3uLists = await loadM3uLists();
+    final m3uActiveId = await activeM3uListId();
     if (!mounted) return;
+    XtreamAccount? active;
+    for (final a in accounts) {
+      if (a.id == activeId) active = a;
+    }
+    active ??= accounts.isEmpty ? null : accounts.first;
     setState(() {
+      _accounts = accounts;
+      _activeAccount = active;
+      _creds = active?.creds;
+      _expiry = active?.expiry;
       _profiles = prefs.getStringList(_kXtProfilesKey) ?? <String>['الأساسي'];
       if (_profiles.isEmpty) _profiles = <String>['الأساسي'];
       _profile = prefs.getString(_kXtProfileKey) ?? _profiles.first;
       if (!_profiles.contains(_profile)) _profile = _profiles.first;
       _kidsOn = prefs.getBool(_kKidsOnKey) ?? false;
       _kidsPin = prefs.getString(_kKidsPinKey);
-      if (server.isNotEmpty && user.isNotEmpty && pass.isNotEmpty) {
-        _creds = XtreamCreds(server, user, pass);
-      }
-      _hasM3u = (prefs.getString(_kUserM3uKey) ?? '').isNotEmpty;
+      _hasM3u = m3uLists.isNotEmpty;
+      _m3uActiveId = m3uActiveId ?? '';
       _loadingCreds = false;
+    });
+  }
+
+  void _openLogin({XtreamAccount? editing}) {
+    _editingAccount = editing;
+    _nameCtl.text = editing?.name ?? '';
+    _serverCtl.text = editing?.server ?? '';
+    _userCtl.text = editing?.user ?? '';
+    _passCtl.text = editing?.pass ?? '';
+    setState(() {
+      _loginError = null;
+      _showLogin = true;
     });
   }
 
@@ -3158,16 +4050,31 @@ class _IptvPageState extends State<IptvPage> {
     try {
       final creds = XtreamCreds(server, user, pass);
       final expiry = await XtreamClient(creds).authenticate();
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kXtServerKey, server);
-      await prefs.setString(_kXtUserKey, user);
-      await prefs.setString(_kXtPassKey, pass);
+      final editing = _editingAccount;
+      final account = XtreamAccount(
+        id: editing?.id ?? _newEntryId(),
+        name: _nameCtl.text.trim().isNotEmpty
+            ? _nameCtl.text.trim()
+            : (editing?.name ?? 'حسابي ${_accounts.length + 1}'),
+        server: server, user: user, pass: pass, expiry: expiry,
+      );
+      final accounts = <XtreamAccount>[
+        for (final a in _accounts)
+          if (a.id != account.id) a,
+        account,
+      ];
+      // الحساب الجديد/المعدل بيبقى هو الشغال على طول.
+      await saveXtreamAccounts(accounts, account.id);
       if (!mounted) return;
       setState(() {
+        _accounts = accounts;
+        _activeAccount = account;
         _creds = creds;
         _expiry = expiry;
+        _editingAccount = null;
         _showLogin = false;
         _tab = 0;
+        _revision++;
       });
     } catch (_) {
       if (!mounted) return;
@@ -3178,33 +4085,175 @@ class _IptvPageState extends State<IptvPage> {
     }
   }
 
-  Future<void> _logout() async {
+  Future<void> _activateAccount(XtreamAccount account) async {
+    await saveXtreamAccounts(_accounts, account.id);
+    if (!mounted) return;
+    setState(() {
+      _activeAccount = account;
+      _creds = account.creds;
+      _expiry = account.expiry;
+      _tab = 0;
+      _revision++;
+    });
+  }
+
+  Future<void> _deleteAccount(XtreamAccount account) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('تسجيل الخروج؟'),
+        title: Text('حذف حساب ${account.name}؟'),
         content: const Text(
-            'هيتمسح السيرفر واسم المستخدم وكلمة السر من الجهاز ده بس.'),
+            'هيتمسح السيرفر واسم المستخدم وكلمة السر بتوع الحساب ده من الجهاز بس. باقي الحسابات مش هتتأثر.'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('لأ')),
           FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('اخرج وامسح')),
+              child: const Text('امسح الحساب')),
         ],
       ),
     );
-    if (ok != true) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kXtServerKey);
-    await prefs.remove(_kXtUserKey);
-    await prefs.remove(_kXtPassKey);
+    if (ok != true || !mounted) return;
+    final accounts =
+        _accounts.where((a) => a.id != account.id).toList();
+    final activeId = _activeAccount?.id == account.id
+        ? (accounts.isEmpty ? null : accounts.first.id)
+        : _activeAccount?.id;
+    await saveXtreamAccounts(accounts, activeId);
+    if (!mounted) return;
+    XtreamAccount? active;
+    for (final a in accounts) {
+      if (a.id == activeId) active = a;
+    }
+    setState(() {
+      _accounts = accounts;
+      _activeAccount = active;
+      _creds = active?.creds;
+      _expiry = active?.expiry;
+      _tab = 0;
+      _revision++;
+    });
+  }
+
+  /// ورقة حسابات Xtream: تبديل وتعديل وحذف وإضافة حساب جديد.
+  Future<void> _showAccounts() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('حسابات IPTV بتاعتي 📡',
+                  style:
+                      TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+              const SizedBox(height: 4),
+              const Text(
+                  'كل حساب باسم يختاره، والتبديل بينهم من هنا. البيانات على جهازك بس.',
+                  style: TextStyle(color: Colors.white60)),
+              const SizedBox(height: 12),
+              if (_accounts.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('لسه مفيش حسابات Xtream محفوظة.'),
+                ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 420),
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: _accounts.length,
+                  itemBuilder: (context, i) {
+                    final a = _accounts[i];
+                    final active = a.id == _activeAccount?.id;
+                    return Card(
+                      color: active
+                          ? const Color(0xFF14532D)
+                          : const Color(0xFF16213A),
+                      child: ListTile(
+                        leading: Icon(
+                            active
+                                ? Icons.check_circle
+                                : Icons.satellite_alt,
+                            color: const Color(0xFF22C55E)),
+                        title: Text(a.name,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w900)),
+                        subtitle: Text(
+                          '${active ? 'شغال دلوقتي ✅ • ' : ''}${a.server}'
+                          '${a.expiry == null ? '' : ' • لحد ${a.expiry}'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: PopupMenuButton<String>(
+                          tooltip: 'خيارات الحساب',
+                          onSelected: (v) async {
+                            if (v == 'activate') {
+                              await _activateAccount(a);
+                              setSheet(() {});
+                            } else if (v == 'edit') {
+                              Navigator.pop(ctx);
+                              _openLogin(editing: a);
+                            } else if (v == 'delete') {
+                              await _deleteAccount(a);
+                              setSheet(() {});
+                            }
+                          },
+                          itemBuilder: (_) => <PopupMenuEntry<String>>[
+                            if (!active)
+                              const PopupMenuItem<String>(
+                                  value: 'activate',
+                                  child: Text('▶️ شغّل الحساب ده')),
+                            const PopupMenuItem<String>(
+                                value: 'edit',
+                                child: Text('✏️ تعديل الحساب')),
+                            const PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Text('🗑️ حذف الحساب')),
+                          ],
+                        ),
+                        onTap: active
+                            ? null
+                            : () async {
+                                await _activateAccount(a);
+                                setSheet(() {});
+                              },
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _openLogin();
+                },
+                icon: const Icon(Icons.add),
+                label: const Text('حساب Xtream جديد'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openM3uLists() async {
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const M3uListsPage()),
+    );
+    if (!mounted) return;
+    final lists = await loadM3uLists();
+    final activeId = await activeM3uListId();
     if (!mounted) return;
     setState(() {
-      _creds = null;
-      _expiry = null;
-      _tab = 0;
+      _hasM3u = lists.isNotEmpty;
+      _m3uActiveId = activeId ?? '';
+      if (changed == true) _revision++;
     });
   }
 
@@ -3330,11 +4379,13 @@ class _IptvPageState extends State<IptvPage> {
     }
     final creds = _creds;
     // محتوى M3U يشتغل في نفس الشاشات حتى من غير حساب Xtream.
-    if (creds == null && (!_hasM3u || _showLogin)) return _loginScreen();
+    if (_showLogin || (creds == null && !_hasM3u)) return _loginScreen();
     final client =
         XtreamClient(creds ?? const XtreamCreds('', '', ''));
     final pages = <Widget>[
       _IptvHome(
+        key: ValueKey(
+            'home-$_profile-${_activeAccount?.id}-$_m3uActiveId-$_revision'),
         client: client,
         profile: _profile,
         kidsOn: _kidsOn,
@@ -3345,7 +4396,7 @@ class _IptvPageState extends State<IptvPage> {
         }),
       ),
       _CatalogSection(
-        key: ValueKey('live-$_profile-$_kidsOn-$_liveCategoryHint'),
+        key: ValueKey('live-$_profile-$_kidsOn-$_liveCategoryHint-${_activeAccount?.id}-$_m3uActiveId-$_revision'),
         client: client,
         type: 'live',
         title: 'القنوات 📺',
@@ -3354,7 +4405,7 @@ class _IptvPageState extends State<IptvPage> {
         initialCategory: _liveCategoryHint,
       ),
       _CatalogSection(
-        key: ValueKey('movie-$_profile-$_kidsOn'),
+        key: ValueKey('movie-$_profile-$_kidsOn-${_activeAccount?.id}-$_m3uActiveId-$_revision'),
         client: client,
         type: 'movie',
         title: 'الأفلام 🎬',
@@ -3362,7 +4413,7 @@ class _IptvPageState extends State<IptvPage> {
         kidsOn: _kidsOn,
       ),
       _CatalogSection(
-        key: ValueKey('series-$_profile-$_kidsOn'),
+        key: ValueKey('series-$_profile-$_kidsOn-${_activeAccount?.id}-$_m3uActiveId-$_revision'),
         client: client,
         type: 'series',
         title: 'المسلسلات 📺',
@@ -3371,7 +4422,7 @@ class _IptvPageState extends State<IptvPage> {
       ),
       const _MediaSection(),
       _FavoritesSection(
-        key: ValueKey('fav-$_profile'),
+        key: ValueKey('fav-$_profile-${_activeAccount?.id}-$_revision'),
         client: client,
         profile: _profile,
       ),
@@ -3379,7 +4430,9 @@ class _IptvPageState extends State<IptvPage> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
-        title: Text(_kidsOn ? 'Smakovic TV 🧒 أطفال' : 'IPTV اشتراكي 📡'),
+        title: Text(_kidsOn
+            ? 'Smakovic TV 🧒 أطفال'
+            : 'IPTV 📡 ${_activeAccount?.name ?? 'قوائم M3U'}'),
         actions: [
           PopupMenuButton<String>(
             tooltip: 'البروفايل',
@@ -3408,11 +4461,14 @@ class _IptvPageState extends State<IptvPage> {
             onPressed: _toggleKids,
           ),
           IconButton(
-            tooltip: creds == null ? 'دخول Xtream' : 'تسجيل الخروج',
-            icon: Icon(creds == null ? Icons.login : Icons.logout),
-            onPressed: creds == null
-                ? () => setState(() => _showLogin = true)
-                : _logout,
+            tooltip: 'قوائم M3U بتاعتي',
+            icon: const Icon(Icons.folder_open),
+            onPressed: _openM3uLists,
+          ),
+          IconButton(
+            tooltip: 'حسابات IPTV',
+            icon: const Icon(Icons.switch_account),
+            onPressed: _showAccounts,
           ),
         ],
       ),
@@ -3495,7 +4551,18 @@ class _IptvPageState extends State<IptvPage> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
-        title: const Text('IPTV اشتراكي 📡'),
+        title: Text(_editingAccount == null
+            ? 'حساب IPTV جديد 📡'
+            : 'تعديل ${_editingAccount!.name} 📡'),
+        leading: (_accounts.isNotEmpty || _hasM3u)
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => setState(() {
+                  _showLogin = false;
+                  _editingAccount = null;
+                }),
+              )
+            : null,
       ),
       body: ListView(
         padding: const EdgeInsets.all(18),
@@ -3525,6 +4592,11 @@ class _IptvPageState extends State<IptvPage> {
             ),
           ],
           const SizedBox(height: 20),
+          TextField(
+            controller: _nameCtl,
+            decoration: deco('اسم الحساب (زي: اشتراك البيت)', Icons.label_outline),
+          ),
+          const SizedBox(height: 12),
           TextField(
             controller: _serverCtl,
             keyboardType: TextInputType.url,
@@ -3561,8 +4633,24 @@ class _IptvPageState extends State<IptvPage> {
                     child: CircularProgressIndicator(strokeWidth: 2.4),
                   )
                 : const Icon(Icons.login),
-            label: const Text('دخول ✅'),
+            label: Text(_editingAccount == null
+                ? 'دخول وحفظ الحساب ✅'
+                : 'حفظ التعديل ✅'),
           ),
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: _openM3uLists,
+            icon: const Icon(Icons.folder_open),
+            label: const Text('قوائم M3U بتاعتي 📂'),
+          ),
+          if (_accounts.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: _showAccounts,
+              icon: const Icon(Icons.switch_account),
+              label: Text('حساباتي المحفوظة (${_accounts.length})'),
+            ),
+          ],
         ],
       ),
     );
@@ -3640,6 +4728,7 @@ Playable _xtreamPlayable(
     resumeKey: item.type == 'live' ? null : 'xt_${item.type}_${item.id}',
     poster: item.image.isEmpty ? null : item.image,
     headers: item.headers,
+    group: item.groupName,
   );
 }
 
@@ -3674,6 +4763,7 @@ void _playXtream(
           playlist: playlist,
           index: idx < 0 ? 0 : idx,
           headers: base.headers,
+          group: base.group,
         ),
       ),
     ),
@@ -3708,6 +4798,7 @@ class _IptvHome extends StatefulWidget {
   final String? expiry;
   final void Function(int tab, [String hint]) onOpenTab;
   const _IptvHome({
+    super.key,
     required this.client,
     required this.profile,
     required this.kidsOn,
@@ -3996,6 +5087,15 @@ class _CatalogSectionState extends State<_CatalogSection> {
       final (m3uCats, m3uItems) = await loadM3uCatalog(widget.type);
       cats = <XtreamCategory>[...cats, ...m3uCats];
       items = <XtreamItem>[...items, ...m3uItems];
+      final catNames = <String, String>{
+        for (final c in cats)
+          c.id: c.name.replaceFirst(RegExp(r'^📂\s*'), ''),
+      };
+      items = items
+          .map((e) => e.groupName.isNotEmpty
+              ? e
+              : e.withGroup(catNames[e.categoryId] ?? 'قنوات'))
+          .toList();
       if (items.isEmpty && xtError != null) throw xtError;
       if (!mounted) return;
       if (widget.kidsOn) {
@@ -4050,8 +5150,9 @@ class _CatalogSectionState extends State<_CatalogSection> {
             client: widget.client, item: item, profile: widget.profile),
       ));
     } else {
+      // اللوحة الجانبية في المشغل محتاجة كل القنوات بمجموعاتها.
       _playXtream(context, widget.client, item, widget.profile,
-          queue: _visible);
+          queue: _items);
     }
   }
 
