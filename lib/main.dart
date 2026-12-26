@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:fvp/fvp.dart' as fvp;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -29,6 +30,17 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  // ويندوز: video_player الرسمي مالوش تنفيذ ويندوز، فبنفعّل محرك fvp
+  // (FFmpeg) على ويندوز بس عشان HLS/TS/MKV يشتغلوا. أندرويد يفضل
+  // على المشغل الرسمي زي ما هو من غير أي تغيير.
+  if (!kIsWeb && Platform.isWindows) {
+    try {
+      fvp.registerWith(options: {
+        'platforms': ['windows'],
+        'video.decoders': ['D3D11', 'NVDEC', 'FFmpeg'],
+      });
+    } catch (_) {}
+  }
   runApp(const SmakovicTvApp());
 }
 
@@ -39,8 +51,16 @@ class Channel {
   final String? stream; // بث رسمي مجاني مباشر إن وجد
   final String? logo; // شعار من قائمة المستخدم (tvg-logo)
   final bool isUser; // من قائمة M3U الشخصية بتاعة المستخدم
+  final String kind; // live | movie | series (تصنيف محتوى M3U)
+  final String tvgId; // معرف دليل البرامج EPG من قائمة M3U
+  final Map<String, String> headers; // هيدرز خاصة بالقناة (EXTVLCOPT)
   const Channel(this.name, this.category, this.freq,
-      [this.stream, this.logo, this.isUser = false]);
+      [this.stream,
+      this.logo,
+      this.isUser = false,
+      this.kind = 'live',
+      this.tvgId = '',
+      this.headers = const <String, String>{}]);
   bool get playable => stream != null;
   // مفتاح المفضلة: قنوات المستخدم بنفس الاسم ما تتلخبطش مع الأصلية.
   String get favKey => isUser ? 'm3u|$name|${stream ?? ''}' : name;
@@ -74,44 +94,132 @@ const String kCatMyList = 'قائمتي M3U 📂';
 const String _kUserM3uKey = 'user_m3u_text';
 const String _kUserM3uSourceKey = 'user_m3u_source';
 const String _kUserM3uAtKey = 'user_m3u_at';
+const String _kUserM3uEpgKey = 'user_m3u_epg_url';
+const String _kUserM3uUrlKey = 'user_m3u_source_url';
 
-/// Parser لملف M3U بتاع المستخدم نفسه.
-/// بيقرأ #EXTINF مع tvg-name و tvg-logo و group-title والاسم بعد الفاصلة،
-/// والرابط في السطر اللي بعده. بيتجاهل التعليقات والأسطر الفاضية،
-/// وبيقبل http و https لروابط قائمة المستخدم الشخصية بس.
-List<Channel> parseM3u(String text) {
+/// تصنيف محتوى M3U: قناة مباشرة ولا فيلم ولا مسلسل، من القسم
+/// والرابط والامتداد، عشان يظهر في شاشته زي محتوى Xtream بالظبط.
+String m3uKind(String group, String name, String url) {
+  final g = group.toLowerCase();
+  final u = url.toLowerCase();
+  final path = Uri.tryParse(url)?.path.toLowerCase() ?? u;
+  final seriesGroup = g.contains('series') ||
+      g.contains('مسلسل') ||
+      g.contains('حلقات') ||
+      g.contains('season');
+  final movieGroup = g.contains('movie') ||
+      g.contains('film') ||
+      g.contains('vod') ||
+      g.contains('أفلام') ||
+      g.contains('افلام') ||
+      g.contains('سينما');
+  if (path.contains('/series/') ||
+      RegExp(r'\bs\d{1,2}\s*e\d{1,3}\b', caseSensitive: false)
+          .hasMatch(name) ||
+      (seriesGroup && !path.contains('/live/'))) {
+    return 'series';
+  }
+  final vodExt = RegExp(r'\.(mp4|mkv|avi|mov|webm|wmv|m4v)(\?|$)')
+      .hasMatch(u);
+  if (path.contains('/movie/') ||
+      path.contains('/vod/') ||
+      (movieGroup && !path.contains('/live/')) ||
+      (vodExt && !path.contains('/live/'))) {
+    return 'movie';
+  }
+  return 'live';
+}
+
+/// اسم من الرابط نفسه لما القناة مالهاش اسم في الملف.
+String _nameFromUrl(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return 'قناة بدون اسم';
+  final segs = uri.pathSegments.where((e) => e.isNotEmpty).toList();
+  for (final seg in segs.reversed) {
+    var t = Uri.decodeComponent(seg);
+    t = t.replaceAll(
+        RegExp(r'\.(m3u8|ts|mp4|mkv|avi|mov|mpd)$', caseSensitive: false),
+        '');
+    t = t.replaceAll(RegExp(r'[_-]+'), ' ').trim();
+    if (t.isNotEmpty && int.tryParse(t) == null && t.length > 1) return t;
+  }
+  return uri.host.isEmpty ? 'قناة بدون اسم' : uri.host;
+}
+
+class M3uParsed {
+  final List<Channel> channels;
+  final String epgUrl;
+  const M3uParsed(this.channels, this.epgUrl);
+}
+
+/// Parser كامل لملف M3U بتاع المستخدم نفسه، بكل الصيغ الشائعة:
+/// #EXTINF بخصائص بعلامات تنصيص أو من غير، tvg-id/tvg-name/tvg-logo/
+/// group-title، #EXTGRP، #EXTVLCOPT (User-Agent/Referer)، #EXTHTTP،
+/// روابط بهيدرز بعد علامة |، روابط من غير اسم (الاسم من الرابط)،
+/// ورابط دليل البرامج x-tvg-url من سطر #EXTM3U. الترتيب الأصلي
+/// بيتحفظ زي ما هو في الملف، والأقسام من group-title/#EXTGRP.
+M3uParsed parseM3uFull(String text) {
   final out = <Channel>[];
   final seen = <String>{};
+  var epgUrl = '';
   String? pendingName;
   String? pendingGroup;
+  String? currentGroup;
   String? pendingLogo;
-  final attrRe = RegExp(r'''([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')''');
+  var pendingTvgId = '';
+  var pendingHeaders = <String, String>{};
+  final attrRe = RegExp(
+      r'''([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))''');
 
-  for (final rawLine in text.split(RegExp(r'\r?\n'))) {
+  void resetPending() {
+    pendingName = null;
+    pendingGroup = null;
+    pendingLogo = null;
+    pendingTvgId = '';
+    pendingHeaders = <String, String>{};
+  }
+
+  for (final rawLine
+      in text.replaceAll('\uFEFF', '').split(RegExp(r'\r?\n'))) {
     final line = rawLine.trim();
     if (line.isEmpty) continue;
+    if (line.startsWith('#EXTM3U')) {
+      for (final m in attrRe.allMatches(line)) {
+        final k = m.group(1)!.toLowerCase();
+        final v = (m.group(2) ?? m.group(3) ?? m.group(4) ?? '').trim();
+        if ((k == 'x-tvg-url' || k == 'url-tvg' || k == 'tvg-url') &&
+            v.isNotEmpty) {
+          epgUrl = v.split(',').first.trim();
+        }
+      }
+      continue;
+    }
     if (line.startsWith('#EXTINF')) {
       final attrs = <String, String>{};
       for (final m in attrRe.allMatches(line)) {
         attrs[m.group(1)!.toLowerCase()] =
-            (m.group(2) ?? m.group(3) ?? '').trim();
+            (m.group(2) ?? m.group(3) ?? m.group(4) ?? '').trim();
       }
-      // الاسم بعد أول فاصلة بره علامات التنصيص.
       var displayName = '';
       var inQuotes = false;
+      var inSingle = false;
       for (var i = 0; i < line.length; i++) {
         final ch = line[i];
-        if (ch == '"') inQuotes = !inQuotes;
-        if (ch == ',' && !inQuotes) {
+        if (ch == '"' && !inSingle) inQuotes = !inQuotes;
+        if (ch == "'" && !inQuotes) inSingle = !inSingle;
+        if (ch == ',' && !inQuotes && !inSingle) {
           displayName = line.substring(i + 1).trim();
           break;
         }
       }
       pendingName = displayName.isNotEmpty
           ? displayName
-          : (attrs['tvg-name'] ?? '').trim();
-      pendingGroup = (attrs['group-title'] ?? '').trim();
-      final logo = (attrs['tvg-logo'] ?? '').trim();
+          : (attrs['tvg-name'] ?? attrs['name'] ?? '').trim();
+      pendingGroup =
+          (attrs['group-title'] ?? attrs['group'] ?? '').trim();
+      if (pendingGroup!.isEmpty) pendingGroup = currentGroup;
+      pendingTvgId = (attrs['tvg-id'] ?? attrs['tvg_id'] ?? '').trim();
+      final logo = (attrs['tvg-logo'] ?? attrs['logo'] ?? '').trim();
       final logoUri = Uri.tryParse(logo);
       pendingLogo = (logoUri != null &&
               (logoUri.scheme == 'http' || logoUri.scheme == 'https') &&
@@ -121,36 +229,84 @@ List<Channel> parseM3u(String text) {
       continue;
     }
     if (line.startsWith('#EXTGRP:')) {
-      pendingGroup = line.substring('#EXTGRP:'.length).trim();
+      currentGroup = line.substring('#EXTGRP:'.length).trim();
+      if (pendingName != null) pendingGroup = currentGroup;
       continue;
     }
-    if (line.startsWith('#')) continue; // تعليقات وباقي الوسوم
-    // سطر رابط القناة اللي قبلها.
-    final uri = Uri.tryParse(line);
+    if (line.startsWith('#EXTVLCOPT:')) {
+      final opt = line.substring('#EXTVLCOPT:'.length).trim();
+      final eq = opt.indexOf('=');
+      if (eq > 0) {
+        final k = opt.substring(0, eq).trim().toLowerCase();
+        final v = opt.substring(eq + 1).trim();
+        if (k == 'http-user-agent' && v.isNotEmpty) {
+          pendingHeaders['User-Agent'] = v;
+        } else if ((k == 'http-referrer' || k == 'http-referer') &&
+            v.isNotEmpty) {
+          pendingHeaders['Referer'] = v;
+        }
+      }
+      continue;
+    }
+    if (line.startsWith('#EXTHTTP:')) {
+      try {
+        final decoded = jsonDecode(line.substring('#EXTHTTP:'.length).trim());
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            final key = k.toString().trim();
+            final val = v.toString().trim();
+            if (key.isNotEmpty && val.isNotEmpty) {
+              pendingHeaders[key] = val;
+            }
+          });
+        }
+      } catch (_) {}
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    // رابط بهيدرز بعد علامة | زي: url|User-Agent=X&Referer=Y
+    var url = line;
+    final headers = Map<String, String>.from(pendingHeaders);
+    final pipe = line.indexOf('|');
+    if (pipe > 0) {
+      url = line.substring(0, pipe).trim();
+      for (final part in line.substring(pipe + 1).split('&')) {
+        final eq = part.indexOf('=');
+        if (eq > 0) {
+          headers[Uri.decodeComponent(part.substring(0, eq)).trim()] =
+              Uri.decodeComponent(part.substring(eq + 1)).trim();
+        }
+      }
+    }
+    final uri = Uri.tryParse(url);
     if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        !(uri.scheme == 'http' ||
+            uri.scheme == 'https' ||
+            uri.scheme == 'rtsp' ||
+            uri.scheme == 'rtmp') ||
         uri.host.isEmpty) {
-      pendingName = null;
-      pendingGroup = null;
-      pendingLogo = null;
+      resetPending();
       continue;
     }
     final name = (pendingName == null || pendingName!.isEmpty)
-        ? 'قناة بدون اسم'
+        ? _nameFromUrl(url)
         : pendingName!;
     final group = (pendingGroup == null || pendingGroup!.isEmpty)
-        ? 'قائمتي'
+        ? (currentGroup == null || currentGroup!.isEmpty
+            ? 'قائمتي'
+            : currentGroup!)
         : pendingGroup!;
-    if (seen.add('$name|$line')) {
-      out.add(Channel(name, group, 'من قائمتك', line, pendingLogo, true));
+    if (seen.add(url)) {
+      out.add(Channel(name, group, 'من قائمتك', url, pendingLogo, true,
+          m3uKind(group, name, url), pendingTvgId, headers));
     }
-    pendingName = null;
-    pendingGroup = null;
-    pendingLogo = null;
-    if (out.length >= 5000) break;
+    resetPending();
+    if (out.length >= 20000) break;
   }
-  return out;
+  return M3uParsed(out, epgUrl);
 }
+
+List<Channel> parseM3u(String text) => parseM3uFull(text).channels;
 
 // قائمة القنوات بتتحدث من ملف channels.json في ريبو البرنامج على GitHub
 // (مجاني). لو الملف مش متاح لأي سبب، البرنامج بيشتغل بآخر نسخة محفوظة
@@ -546,11 +702,14 @@ class _HomePageState extends State<HomePage> {
       list = list.where((c) =>
           c.name.contains(q) || c.freq.contains(q) || c.category.contains(q));
     }
-    final out = list.toList()
-      ..sort((a, b) {
+    final out = list.toList();
+    // قائمة M3U بترتيبها الأصلي في الملف زي برامج IPTV، من غير فرز.
+    if (_category != kCatMyList) {
+      out.sort((a, b) {
         if (a.playable != b.playable) return a.playable ? -1 : 1;
         return a.name.compareTo(b.name);
       });
+    }
     return out;
   }
 
@@ -575,6 +734,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _openMyList() async {
+    final prefs0 = await SharedPreferences.getInstance();
+    final prefs0Url = prefs0.getString(_kUserM3uUrlKey);
+    if (!mounted) return;
     final result = await Navigator.of(context).push<M3uImportResult>(
       MaterialPageRoute(
         builder: (_) => M3uImportPage(
@@ -583,6 +745,7 @@ class _HomePageState extends State<HomePage> {
           currentAt: _userM3uAt == null
               ? null
               : _formatDateTime(_userM3uAt!),
+          currentUrl: prefs0Url,
         ),
       ),
     );
@@ -592,6 +755,8 @@ class _HomePageState extends State<HomePage> {
       await prefs.remove(_kUserM3uKey);
       await prefs.remove(_kUserM3uSourceKey);
       await prefs.remove(_kUserM3uAtKey);
+      await prefs.remove(_kUserM3uEpgKey);
+      await prefs.remove(_kUserM3uUrlKey);
       if (!mounted) return;
       setState(() {
         _userChannels = <Channel>[];
@@ -608,6 +773,8 @@ class _HomePageState extends State<HomePage> {
     await prefs.setString(_kUserM3uKey, result.rawText);
     await prefs.setString(_kUserM3uSourceKey, result.source);
     await prefs.setInt(_kUserM3uAtKey, now.millisecondsSinceEpoch);
+    await prefs.setString(_kUserM3uEpgKey, result.epgUrl);
+    await prefs.setString(_kUserM3uUrlKey, result.sourceUrl);
     if (!mounted) return;
     setState(() {
       _userChannels = result.channels;
@@ -623,7 +790,7 @@ class _HomePageState extends State<HomePage> {
       SnackBar(
         content: Text(hasExample
             ? 'اتضافت ${result.channels.length} قناة ✅ بس دي روابط وهمية تجريبية (example.com) مش هتشتغل، حط روابط اشتراكك الحقيقية مكانها'
-            : 'اتضافت قائمتك ✅ ${result.channels.length} قناة'),
+            : 'اتضافت قائمتك ✅ ${result.channels.where((c) => c.kind == 'live').length} قناة • ${result.channels.where((c) => c.kind == 'movie').length} فيلم • ${result.channels.where((c) => c.kind == 'series').length} مسلسل/حلقة'),
         duration: const Duration(seconds: 6),
       ),
     );
@@ -633,9 +800,9 @@ class _HomePageState extends State<HomePage> {
     if (ch.playable) {
       // قائمة التنقل جوه المشغل: القنوات الشغالة الظاهرة دلوقتي بنفس ترتيبها،
       // عشان يقدر ينقل للقناة اللي قبلها/بعدها من غير ما يخرج للقائمة.
-      var queue = _visible.where((c) => c.playable).toList();
+      var queue = _visible.where((c) => c.playable && c.kind == ch.kind).toList();
       if (!queue.contains(ch)) {
-        queue = _allChannels.where((c) => c.playable).toList();
+        queue = _allChannels.where((c) => c.playable && c.kind == ch.kind).toList();
       }
       final idx = queue.indexOf(ch);
       final playlist = queue.map(Playable.fromChannel).toList();
@@ -677,7 +844,9 @@ class _HomePageState extends State<HomePage> {
     final channels = _visible;
     final playableCount = _channels.where((c) => c.playable).length;
     final width = MediaQuery.of(context).size.width;
-    final columns = width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2));
+    final columns = width > 1600
+        ? 7
+        : (width > 1300 ? 6 : (width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2))));
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
@@ -1005,6 +1174,7 @@ class _PlayerPageState extends State<PlayerPage>
   bool _buffering = false;
   bool _reconnecting = false;
   bool _userPaused = false;
+  bool _fullscreen = false;
   int _reconnectRound = 0;
   DateTime? _bufferingSince;
   DateTime? _stableSince;
@@ -1187,7 +1357,7 @@ class _PlayerPageState extends State<PlayerPage>
           )
         : VideoPlayerController.networkUrl(
             Uri.parse(url),
-            httpHeaders: _kStreamHeaders,
+            httpHeaders: <String, String>{..._kStreamHeaders, ..._p.headers},
             formatHint: lower.contains('.m3u8')
                 ? VideoFormat.hls
                 : (lower.contains('.mpd') ? VideoFormat.dash : null),
@@ -1420,6 +1590,29 @@ class _PlayerPageState extends State<PlayerPage>
     });
   }
 
+  Future<void> _togglePlayPause() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    if (c.value.isPlaying) {
+      _userPaused = true;
+      await c.pause();
+    } else {
+      _userPaused = false;
+      await c.play();
+    }
+    if (mounted) setState(() {});
+    _armHide();
+  }
+
+  Future<void> _toggleFullscreen() async {
+    _fullscreen = !_fullscreen;
+    await SystemChrome.setEnabledSystemUIMode(
+      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+    );
+    if (mounted) setState(() {});
+    _armHide();
+  }
+
   void _toggleControls() {
     setState(() => _showControls = !_showControls);
     if (_showControls) _armHide();
@@ -1551,6 +1744,7 @@ class _PlayerPageState extends State<PlayerPage>
     c?.removeListener(_onTick);
     c?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
   }
 
@@ -1561,6 +1755,11 @@ class _PlayerPageState extends State<PlayerPage>
     final duration = ready ? controller.value.duration : Duration.zero;
     final position = ready ? controller.value.position : Duration.zero;
     final isVod = !_p.isLive && duration > Duration.zero;
+    final mq = MediaQuery.of(context);
+    // شاشة ضيقة (طولي) أو قصيرة (عرضي): أزرار أصغر ومسافات أقل
+    // عشان شريط التحكم ما يتقصش ولا يختفي ورا شريط تنقل التليفون.
+    final compactControls = mq.size.width < 560 || mq.size.height < 430;
+    final controlGap = compactControls ? 5.0 : 10.0;
     return Scaffold(
       backgroundColor: Colors.black,
       body: Focus(
@@ -1571,16 +1770,69 @@ class _PlayerPageState extends State<PlayerPage>
           if (key == LogicalKeyboardKey.arrowUp ||
               key == LogicalKeyboardKey.channelUp ||
               key == LogicalKeyboardKey.arrowRight) {
-            _switchChannel(1);
+            if (isVod && key == LogicalKeyboardKey.arrowRight) {
+              _seekBy(10);
+            } else if (isVod && key == LogicalKeyboardKey.arrowUp) {
+              final c = _controller;
+              if (c != null && c.value.isInitialized) {
+                c.setVolume((c.value.volume + 0.1).clamp(0.0, 1.0));
+              }
+            } else {
+              _switchChannel(1);
+            }
             return KeyEventResult.handled;
           }
           if (key == LogicalKeyboardKey.arrowDown ||
               key == LogicalKeyboardKey.channelDown ||
               key == LogicalKeyboardKey.arrowLeft) {
-            _switchChannel(-1);
+            // في الأفلام الأسهم تقديم/تأخير وصوت، وفي القنوات تنقل.
+            if (isVod && key == LogicalKeyboardKey.arrowLeft) {
+              _seekBy(-10);
+            } else if (isVod && key == LogicalKeyboardKey.arrowDown) {
+              final c = _controller;
+              if (c != null && c.value.isInitialized) {
+                c.setVolume((c.value.volume - 0.1).clamp(0.0, 1.0));
+              }
+            } else {
+              _switchChannel(-1);
+            }
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.space ||
+              key == LogicalKeyboardKey.keyK ||
+              key == LogicalKeyboardKey.mediaPlayPause) {
+            _togglePlayPause();
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.keyF ||
+              key == LogicalKeyboardKey.f11) {
+            _toggleFullscreen();
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.escape) {
+            if (_fullscreen) {
+              _toggleFullscreen();
+            } else {
+              Navigator.pop(context);
+            }
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.keyM) {
+            final c = _controller;
+            if (c != null && c.value.isInitialized) {
+              c.setVolume(c.value.volume == 0 ? 1 : 0);
+              if (mounted) setState(() {});
+            }
             return KeyEventResult.handled;
           }
           return KeyEventResult.ignored;
+        },
+        child: MouseRegion(
+        onHover: (_) {
+          if (!_showControls && mounted) {
+            setState(() => _showControls = true);
+          }
+          _armHide();
         },
         child: GestureDetector(
         onTap: _toggleControls,
@@ -1635,7 +1887,7 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             if (_toast != null)
               Positioned(
-                top: 84,
+                top: mq.viewPadding.top + 72,
                 left: 0,
                 right: 0,
                 child: Center(
@@ -1694,8 +1946,11 @@ class _PlayerPageState extends State<PlayerPage>
                 top: 0,
                 left: 0,
                 right: 0,
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(8, 28, 16, 14),
+                child: SafeArea(
+                  bottom: false,
+                  minimum: const EdgeInsets.only(top: 10),
+                  child: Container(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 16, 14),
                   decoration: const BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
@@ -1732,6 +1987,7 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                     ],
                   ),
+                  ),
                 ),
               ),
             if (_showControls && (ready || _hasQueue))
@@ -1739,8 +1995,13 @@ class _PlayerPageState extends State<PlayerPage>
                 bottom: 0,
                 left: 0,
                 right: 0,
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
+                child: SafeArea(
+                  top: false,
+                  // يرفع الأزرار فوق شريط تنقل التليفون دايمًا،
+                  // حتى لو مفيش inset (حد أدنى ١٨).
+                  minimum: const EdgeInsets.only(bottom: 18),
+                  child: Container(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
                   decoration: const BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.bottomCenter,
@@ -1775,27 +2036,30 @@ class _PlayerPageState extends State<PlayerPage>
                                     const TextStyle(color: Colors.white70)),
                           ],
                         ),
-                      Row(
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           if (isVod)
                             IconButton.filledTonal(
-                              iconSize: 26,
+                              iconSize: compactControls ? 22 : 26,
                               tooltip: 'تأخير ١٠ ثواني',
                               icon: const Icon(Icons.replay_10),
                               onPressed: () => _seekBy(-10),
                             ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           if (_hasQueue)
                             IconButton.filledTonal(
-                              iconSize: 28,
+                              iconSize: compactControls ? 24 : 28,
                               tooltip: 'القناة اللي قبلها',
                               icon: const Icon(Icons.skip_previous),
                               onPressed: () => _switchChannel(-1),
                             ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filled(
-                            iconSize: 34,
+                            iconSize: compactControls ? 28 : 34,
                             icon: Icon(ready && controller.value.isPlaying
                                 ? Icons.pause
                                 : Icons.play_arrow),
@@ -1813,32 +2077,32 @@ class _PlayerPageState extends State<PlayerPage>
                                     _armHide();
                                   },
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           if (_hasQueue)
                             IconButton.filledTonal(
-                              iconSize: 28,
+                              iconSize: compactControls ? 24 : 28,
                               tooltip: 'القناة اللي بعدها',
                               icon: const Icon(Icons.skip_next),
                               onPressed: () => _switchChannel(1),
                             ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           if (isVod)
                             IconButton.filledTonal(
-                              iconSize: 26,
+                              iconSize: compactControls ? 22 : 26,
                               tooltip: 'تقديم ١٠ ثواني',
                               icon: const Icon(Icons.forward_10),
                               onPressed: () => _seekBy(10),
                             ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filledTonal(
-                            iconSize: 24,
+                            iconSize: compactControls ? 20 : 24,
                             tooltip: 'إعادة تحميل',
                             icon: const Icon(Icons.refresh),
                             onPressed: () => _start(_p.url, manual: true),
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filledTonal(
-                            iconSize: 24,
+                            iconSize: compactControls ? 20 : 24,
                             tooltip: 'كتم الصوت',
                             icon: Icon(ready && controller.value.volume == 0
                                 ? Icons.volume_off
@@ -1854,34 +2118,46 @@ class _PlayerPageState extends State<PlayerPage>
                               _armHide();
                             },
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filledTonal(
-                            iconSize: 24,
+                            iconSize: compactControls ? 20 : 24,
                             tooltip: 'الجودة',
                             icon: const Icon(Icons.hd),
                             onPressed: _pickQuality,
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filledTonal(
-                            iconSize: 24,
+                            iconSize: compactControls ? 20 : 24,
                             tooltip: 'السرعة',
                             icon: const Icon(Icons.speed),
                             onPressed: _pickSpeed,
                           ),
-                          const SizedBox(width: 10),
+                          SizedBox(width: controlGap),
                           IconButton.filledTonal(
-                            iconSize: 24,
+                            iconSize: compactControls ? 20 : 24,
                             tooltip: 'الصوت والترجمة',
                             icon: const Icon(Icons.subtitles),
                             onPressed: _tracksInfo,
                           ),
+                          SizedBox(width: controlGap),
+                          IconButton.filledTonal(
+                            iconSize: compactControls ? 20 : 24,
+                            tooltip: 'ملء الشاشة (F)',
+                            icon: Icon(_fullscreen
+                                ? Icons.fullscreen_exit
+                                : Icons.fullscreen),
+                            onPressed: _toggleFullscreen,
+                          ),
                         ],
+                        ),
                       ),
                     ],
+                  ),
                   ),
                 ),
               ),
           ],
+        ),
         ),
         ),
       ),
@@ -1895,11 +2171,15 @@ class M3uImportResult {
   final String rawText;
   final String source;
   final bool delete;
+  final String epgUrl;
+  final String sourceUrl;
   const M3uImportResult({
     required this.channels,
     required this.rawText,
     required this.source,
     this.delete = false,
+    this.epgUrl = '',
+    this.sourceUrl = '',
   });
 }
 
@@ -1909,11 +2189,13 @@ class M3uImportPage extends StatefulWidget {
   final int currentCount;
   final String? currentSource;
   final String? currentAt;
+  final String? currentUrl;
   const M3uImportPage({
     super.key,
     required this.currentCount,
     this.currentSource,
     this.currentAt,
+    this.currentUrl,
   });
   @override
   State<M3uImportPage> createState() => _M3uImportPageState();
@@ -1932,8 +2214,9 @@ class _M3uImportPageState extends State<M3uImportPage> {
     super.dispose();
   }
 
-  void _finish(String text, String source) {
-    final channels = parseM3u(text);
+  void _finish(String text, String source, {String sourceUrl = ''}) {
+    final parsed = parseM3uFull(text);
+    final channels = parsed.channels;
     if (channels.isEmpty) {
       setState(() {
         _loading = false;
@@ -1943,12 +2226,18 @@ class _M3uImportPageState extends State<M3uImportPage> {
       return;
     }
     Navigator.of(context).pop(
-      M3uImportResult(channels: channels, rawText: text, source: source),
+      M3uImportResult(
+        channels: channels,
+        rawText: text,
+        source: source,
+        epgUrl: parsed.epgUrl,
+        sourceUrl: sourceUrl,
+      ),
     );
   }
 
-  Future<void> _importFromUrl() async {
-    final urlText = _url.text.trim();
+  Future<void> _importFromUrl([String? given]) async {
+    final urlText = (given ?? _url.text).trim();
     final uri = Uri.tryParse(urlText);
     if (uri == null ||
         (uri.scheme != 'http' && uri.scheme != 'https') ||
@@ -1964,21 +2253,23 @@ class _M3uImportPageState extends State<M3uImportPage> {
       ..connectionTimeout = const Duration(seconds: 15);
     try {
       final request = await client.getUrl(uri);
-      request.headers.set(HttpHeaders.userAgentHeader, 'SmakovicTV/1.0');
+      request.headers.set(HttpHeaders.userAgentHeader,
+          _kStreamHeaders['User-Agent']!);
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
       final response =
           await request.close().timeout(const Duration(seconds: 30));
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
-      final body = await response
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 30));
-      if (body.length > 8 * 1024 * 1024) {
+      final bytes = await response
+          .fold<List<int>>(<int>[], (a, b) => a..addAll(b))
+          .timeout(const Duration(seconds: 60));
+      if (bytes.length > 32 * 1024 * 1024) {
         throw const FormatException('file too large');
       }
       if (!mounted) return;
-      _finish(body, 'رابط M3U');
+      _finish(utf8.decode(bytes, allowMalformed: true), 'رابط M3U',
+          sourceUrl: urlText);
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -2002,6 +2293,39 @@ class _M3uImportPageState extends State<M3uImportPage> {
       _error = null;
     });
     _finish(text, 'ملف ملصوق');
+  }
+
+  Future<void> _importFromFile() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['m3u', 'm3u8', 'txt'],
+        withData: true,
+      );
+      final file = result?.files.single;
+      if (file == null) return;
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+      String text;
+      if (file.bytes != null) {
+        text = utf8.decode(file.bytes!, allowMalformed: true);
+      } else if (file.path != null) {
+        text = utf8.decode(await File(file.path!).readAsBytes(),
+            allowMalformed: true);
+      } else {
+        throw const FormatException('no file data');
+      }
+      if (!mounted) return;
+      _finish(text, 'ملف ${file.name}');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'ما قدرناش نقرا الملف ده. اتأكد إنه ملف M3U وحاول تاني.';
+      });
+    }
   }
 
   Future<void> _confirmDelete() async {
@@ -2060,10 +2384,24 @@ class _M3uImportPageState extends State<M3uImportPage> {
                   '${widget.currentAt == null ? '' : ' • اتضافت ${widget.currentAt}'}'
                   '\nأي استيراد جديد هيستبدلها.',
                 ),
-                trailing: IconButton(
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if ((widget.currentUrl ?? '').isNotEmpty)
+                      IconButton(
+                        tooltip: 'تحديث القائمة من الرابط',
+                        icon: const Icon(Icons.refresh,
+                            color: Color(0xFF22C55E)),
+                        onPressed: _loading
+                            ? null
+                            : () => _importFromUrl(widget.currentUrl),
+                      ),
+                    IconButton(
                   tooltip: 'حذف قائمتي',
                   icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
                   onPressed: _loading ? null : _confirmDelete,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -2133,6 +2471,15 @@ class _M3uImportPageState extends State<M3uImportPage> {
             icon: const Icon(Icons.content_paste_go),
             label: const Text('استيراد القائمة الملصوقة ✅'),
           ),
+          const SizedBox(height: 24),
+          const Text('٣) أو اختار ملف M3U من جهازك',
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+          const SizedBox(height: 8),
+          FilledButton.tonalIcon(
+            onPressed: _loading ? null : _importFromFile,
+            icon: const Icon(Icons.folder_open),
+            label: const Text('اختار ملف M3U 📂'),
+          ),
           const SizedBox(height: 16),
           const Text(
             'ملحوظة: الروابط الوهمية زي example.com دي أمثلة بس ومش هتشتغل. حط روابط قنواتك الحقيقية من اشتراكك مكانها.',
@@ -2171,6 +2518,7 @@ class Playable {
   // قائمة القنوات للتنقل جوه المشغل (قبلها/بعدها) وترتيب القناة الحالية فيها.
   final List<Playable> playlist;
   final int index;
+  final Map<String, String> headers;
   const Playable({
     required this.name,
     required this.url,
@@ -2180,6 +2528,7 @@ class Playable {
     this.poster,
     this.playlist = const <Playable>[],
     this.index = 0,
+    this.headers = const <String, String>{},
   });
   bool get isFile => url.startsWith('/') || url.startsWith('file://');
   String get filePath => url.startsWith('file://') ? url.substring(7) : url;
@@ -2194,10 +2543,14 @@ class Playable {
         subtitle: ch.isUser
             ? 'من قائمتك M3U 📂 • ${ch.category}'
             : 'بث رسمي مباشر • نايل سات ${ch.freq}',
-        isLive: true,
+        isLive: ch.kind == 'live',
+        resumeKey: ch.kind == 'live'
+            ? null
+            : 'm3u_${(ch.stream ?? '').hashCode}',
         poster: ch.logo,
         playlist: playlist,
         index: index,
+        headers: ch.headers,
       );
 }
 
@@ -2292,7 +2645,9 @@ class XtreamItem {
   final String rating;
   final String plot;
   final String duration;
-  final String directUrl; // للحلقات وروابط الميديا المباشرة
+  final String directUrl; // للحلقات وروابط الميديا المباشرة وM3U
+  final String epgId; // tvg-id من M3U لدليل البرامج
+  final Map<String, String> headers;
   const XtreamItem({
     required this.id,
     required this.name,
@@ -2304,6 +2659,8 @@ class XtreamItem {
     this.plot = '',
     this.duration = '',
     this.directUrl = '',
+    this.epgId = '',
+    this.headers = const <String, String>{},
   });
   String get favKey => '$type|$id|$name';
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -2317,6 +2674,8 @@ class XtreamItem {
         'plot': plot,
         'duration': duration,
         'directUrl': directUrl,
+        'epgId': epgId,
+        'headers': headers,
       };
   static XtreamItem fromJson(Map<String, dynamic> m) => XtreamItem(
         id: (m['id'] ?? '').toString(),
@@ -2329,6 +2688,11 @@ class XtreamItem {
         plot: (m['plot'] ?? '').toString(),
         duration: (m['duration'] ?? '').toString(),
         directUrl: (m['directUrl'] ?? '').toString(),
+        epgId: (m['epgId'] ?? '').toString(),
+        headers: m['headers'] is Map
+            ? (m['headers'] as Map).map(
+                (k, v) => MapEntry(k.toString(), v.toString()))
+            : const <String, String>{},
       );
 }
 
@@ -2353,6 +2717,132 @@ class EpgEntry {
     final done = DateTime.now().difference(start!).inSeconds;
     return (done / total).clamp(0.0, 1.0);
   }
+}
+
+
+/// تحويل محتوى M3U لعناصر كتالوج تظهر في شاشات القنوات/الأفلام/
+/// المسلسلات زي Xtream بالظبط (أقسامها من group-title).
+Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
+    String type) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final text = prefs.getString(_kUserM3uKey) ?? '';
+    if (text.isEmpty) return (<XtreamCategory>[], <XtreamItem>[]);
+    final channels = parseM3u(text).where((c) => c.kind == type).toList();
+    final cats = <String, XtreamCategory>{};
+    final items = <XtreamItem>[];
+    for (final c in channels) {
+      final catId = 'm3u:${c.category}';
+      cats.putIfAbsent(catId, () => XtreamCategory(catId, '📂 ${c.category}'));
+      items.add(XtreamItem(
+        id: 'm3u_${(c.stream ?? '').hashCode}',
+        name: c.name,
+        image: c.logo ?? '',
+        categoryId: catId,
+        type: type,
+        plot: 'من قائمتك M3U 📂 • ${c.category}',
+        directUrl: c.stream ?? '',
+        epgId: c.tvgId,
+        headers: c.headers,
+      ));
+    }
+    return (cats.values.toList(), items);
+  } catch (_) {
+    return (<XtreamCategory>[], <XtreamItem>[]);
+  }
+}
+
+final Map<String, Future<String>> _xmltvCache = <String, Future<String>>{};
+
+/// دليل برامج M3U من رابط XMLTV اللي في ملف القائمة (x-tvg-url)،
+/// بنفس tvg-id بتاع القناة. بيتحفظ في الذاكرة طول الجلسة.
+Future<List<EpgEntry>> m3uEpg(String tvgId) async {
+  if (tvgId.isEmpty) return <EpgEntry>[];
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final url = prefs.getString(_kUserM3uEpgKey) ?? '';
+    if (url.isEmpty) return <EpgEntry>[];
+    final body = await _xmltvCache.putIfAbsent(url, () async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
+      try {
+        final req = await client.getUrl(Uri.parse(url));
+        req.headers.set(HttpHeaders.userAgentHeader, _kStreamHeaders['User-Agent']!);
+        final res = await req.close().timeout(const Duration(seconds: 45));
+        if (res.statusCode != 200) throw HttpException('${res.statusCode}');
+        final bytes = await res
+            .fold<List<int>>(<int>[], (a, b) => a..addAll(b))
+            .timeout(const Duration(seconds: 60));
+        return utf8.decode(bytes, allowMalformed: true);
+      } finally {
+        client.close(force: true);
+      }
+    });
+    return parseXmltv(body, tvgId);
+  } catch (_) {
+    return <EpgEntry>[];
+  }
+}
+
+List<EpgEntry> parseXmltv(String xml, String channelId) {
+  final out = <EpgEntry>[];
+  DateTime? parseXmlTime(String v) {
+    final m = RegExp(r'^(\d{14})\s*([+-]\d{4})?').firstMatch(v.trim());
+    if (m == null) return null;
+    final d = m.group(1)!;
+    var dt = DateTime.utc(
+      int.parse(d.substring(0, 4)), int.parse(d.substring(4, 6)),
+      int.parse(d.substring(6, 8)), int.parse(d.substring(8, 10)),
+      int.parse(d.substring(10, 12)), int.parse(d.substring(12, 14)),
+    );
+    final tz = m.group(2);
+    if (tz != null) {
+      final sign = tz.startsWith('-') ? -1 : 1;
+      final off = Duration(
+          hours: int.parse(tz.substring(1, 3)),
+          minutes: int.parse(tz.substring(3, 5)));
+      dt = dt.subtract(off * sign);
+    }
+    return dt.toLocal();
+  }
+
+  String unescape(String v) => v
+      .replaceAll('&amp;', '&')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .trim();
+  final progRe = RegExp(
+      r'<programme\s+[^>]*channel="([^"]*)"[^>]*>(.*?)</programme>',
+      dotAll: true);
+  for (final m in progRe.allMatches(xml)) {
+    if (m.group(1) != channelId) continue;
+    final tag = m.group(0)!;
+    final start = RegExp(r'start="([^"]*)"').firstMatch(tag)?.group(1) ?? '';
+    final stop = RegExp(r'stop="([^"]*)"').firstMatch(tag)?.group(1) ?? '';
+    final inner = m.group(2) ?? '';
+    final title =
+        RegExp(r'<title[^>]*>(.*?)</title>', dotAll: true)
+                .firstMatch(inner)
+                ?.group(1) ??
+            '';
+    final desc = RegExp(r'<desc[^>]*>(.*?)</desc>', dotAll: true)
+            .firstMatch(inner)
+            ?.group(1) ??
+        '';
+    if (title.trim().isEmpty) continue;
+    out.add(EpgEntry(unescape(title), parseXmlTime(start),
+        parseXmlTime(stop), unescape(desc)));
+    if (out.length >= 60) break;
+  }
+  out.sort((a, b) =>
+      (a.start ?? DateTime(2100)).compareTo(b.start ?? DateTime(2100)));
+  final now = DateTime.now();
+  return out
+      .where((e) => e.end == null || e.end!.isAfter(now))
+      .take(12)
+      .toList();
 }
 
 String _maybeBase64(String s) {
@@ -2608,6 +3098,8 @@ class _IptvPageState extends State<IptvPage> {
   bool _kidsOn = false;
   String? _kidsPin;
   String _liveCategoryHint = '';
+  bool _hasM3u = false;
+  bool _showLogin = false;
 
   final TextEditingController _serverCtl = TextEditingController();
   final TextEditingController _userCtl = TextEditingController();
@@ -2646,6 +3138,7 @@ class _IptvPageState extends State<IptvPage> {
       if (server.isNotEmpty && user.isNotEmpty && pass.isNotEmpty) {
         _creds = XtreamCreds(server, user, pass);
       }
+      _hasM3u = (prefs.getString(_kUserM3uKey) ?? '').isNotEmpty;
       _loadingCreds = false;
     });
   }
@@ -2673,6 +3166,7 @@ class _IptvPageState extends State<IptvPage> {
       setState(() {
         _creds = creds;
         _expiry = expiry;
+        _showLogin = false;
         _tab = 0;
       });
     } catch (_) {
@@ -2835,8 +3329,10 @@ class _IptvPageState extends State<IptvPage> {
       );
     }
     final creds = _creds;
-    if (creds == null) return _loginScreen();
-    final client = XtreamClient(creds);
+    // محتوى M3U يشتغل في نفس الشاشات حتى من غير حساب Xtream.
+    if (creds == null && (!_hasM3u || _showLogin)) return _loginScreen();
+    final client =
+        XtreamClient(creds ?? const XtreamCreds('', '', ''));
     final pages = <Widget>[
       _IptvHome(
         client: client,
@@ -2912,31 +3408,76 @@ class _IptvPageState extends State<IptvPage> {
             onPressed: _toggleKids,
           ),
           IconButton(
-            tooltip: 'تسجيل الخروج',
-            icon: const Icon(Icons.logout),
-            onPressed: _logout,
+            tooltip: creds == null ? 'دخول Xtream' : 'تسجيل الخروج',
+            icon: Icon(creds == null ? Icons.login : Icons.logout),
+            onPressed: creds == null
+                ? () => setState(() => _showLogin = true)
+                : _logout,
           ),
         ],
       ),
-      body: IndexedStack(index: _tab, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
-              icon: Icon(Icons.home), label: 'الرئيسية'),
-          NavigationDestination(
-              icon: Icon(Icons.live_tv), label: 'قنوات'),
-          NavigationDestination(
-              icon: Icon(Icons.movie), label: 'أفلام'),
-          NavigationDestination(
-              icon: Icon(Icons.video_library), label: 'مسلسلات'),
-          NavigationDestination(
-              icon: Icon(Icons.folder_open), label: 'ميديا'),
-          NavigationDestination(
-              icon: Icon(Icons.star), label: 'مفضلة'),
-        ],
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 840;
+          final content = Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1680),
+              child: IndexedStack(index: _tab, children: pages),
+            ),
+          );
+          if (!wide) return content;
+          // تابلت وويندوز: سكة تنقل جانبية بدل الشريط السفلي.
+          return Row(
+            children: [
+              NavigationRail(
+                extended: constraints.maxWidth >= 1200,
+                selectedIndex: _tab,
+                onDestinationSelected: (i) => setState(() => _tab = i),
+                labelType: constraints.maxWidth >= 1200
+                    ? NavigationRailLabelType.none
+                    : NavigationRailLabelType.all,
+                destinations: const [
+                  NavigationRailDestination(
+                      icon: Icon(Icons.home), label: Text('الرئيسية')),
+                  NavigationRailDestination(
+                      icon: Icon(Icons.live_tv), label: Text('قنوات')),
+                  NavigationRailDestination(
+                      icon: Icon(Icons.movie), label: Text('أفلام')),
+                  NavigationRailDestination(
+                      icon: Icon(Icons.video_library),
+                      label: Text('مسلسلات')),
+                  NavigationRailDestination(
+                      icon: Icon(Icons.folder_open), label: Text('ميديا')),
+                  NavigationRailDestination(
+                      icon: Icon(Icons.star), label: Text('مفضلة')),
+                ],
+              ),
+              const VerticalDivider(width: 1),
+              Expanded(child: content),
+            ],
+          );
+        },
       ),
+      bottomNavigationBar: MediaQuery.of(context).size.width >= 840
+          ? null
+          : NavigationBar(
+              selectedIndex: _tab,
+              onDestinationSelected: (i) => setState(() => _tab = i),
+              destinations: const [
+                NavigationDestination(
+                    icon: Icon(Icons.home), label: 'الرئيسية'),
+                NavigationDestination(
+                    icon: Icon(Icons.live_tv), label: 'قنوات'),
+                NavigationDestination(
+                    icon: Icon(Icons.movie), label: 'أفلام'),
+                NavigationDestination(
+                    icon: Icon(Icons.video_library), label: 'مسلسلات'),
+                NavigationDestination(
+                    icon: Icon(Icons.folder_open), label: 'ميديا'),
+                NavigationDestination(
+                    icon: Icon(Icons.star), label: 'مفضلة'),
+              ],
+            ),
     );
   }
 
@@ -3098,6 +3639,7 @@ Playable _xtreamPlayable(
     isLive: item.type == 'live',
     resumeKey: item.type == 'live' ? null : 'xt_${item.type}_${item.id}',
     poster: item.image.isEmpty ? null : item.image,
+    headers: item.headers,
   );
 }
 
@@ -3114,7 +3656,7 @@ void _playXtream(
   final liveQueue = (queue ?? const <XtreamItem>[])
       .where((e) => e.type == 'live')
       .toList();
-  final idx = liveQueue.indexWhere((e) => e.id == item.id);
+  final idx = liveQueue.indexWhere((e) => e.id == item.id && e.directUrl == item.directUrl);
   final playlist = (item.type == 'live' && liveQueue.length > 1 && idx >= 0)
       ? liveQueue.map((e) => _xtreamPlayable(client, e)).toList()
       : const <Playable>[];
@@ -3131,6 +3673,7 @@ void _playXtream(
           poster: base.poster,
           playlist: playlist,
           index: idx < 0 ? 0 : idx,
+          headers: base.headers,
         ),
       ),
     ),
@@ -3272,7 +3815,7 @@ class _IptvHomeState extends State<_IptvHome> {
 
   void _openItem(BuildContext context, XtreamItem item,
       [List<XtreamItem>? queue]) {
-    if (item.type == 'series') {
+    if (item.type == 'series' && item.directUrl.isEmpty) {
       Navigator.of(context).push(MaterialPageRoute(
         builder: (_) => _SeriesDetailPage(
             client: widget.client, item: item, profile: widget.profile),
@@ -3436,13 +3979,25 @@ class _CatalogSectionState extends State<_CatalogSection> {
     });
     try {
       final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
-      final results = await Future.wait<dynamic>([
-        widget.client.categories(widget.type),
-        widget.client.items(widget.type),
-      ]);
+      var cats = <XtreamCategory>[];
+      var items = <XtreamItem>[];
+      Object? xtError;
+      try {
+        final results = await Future.wait<dynamic>([
+          widget.client.categories(widget.type),
+          widget.client.items(widget.type),
+        ]);
+        cats = results[0] as List<XtreamCategory>;
+        items = results[1] as List<XtreamItem>;
+      } catch (e) {
+        xtError = e;
+      }
+      // محتوى M3U بيظهر في نفس الشاشة زي Xtream بالظبط.
+      final (m3uCats, m3uItems) = await loadM3uCatalog(widget.type);
+      cats = <XtreamCategory>[...cats, ...m3uCats];
+      items = <XtreamItem>[...items, ...m3uItems];
+      if (items.isEmpty && xtError != null) throw xtError;
       if (!mounted) return;
-      var cats = results[0] as List<XtreamCategory>;
-      var items = results[1] as List<XtreamItem>;
       if (widget.kidsOn) {
         final kidCatIds =
             cats.where((c) => _isKidsText(c.name)).map((c) => c.id).toSet();
@@ -3484,7 +4039,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
   }
 
   void _openItem(XtreamItem item) {
-    if (item.type == 'series') {
+    if (item.type == 'series' && item.directUrl.isEmpty) {
       Navigator.of(context).push(MaterialPageRoute(
         builder: (_) => _SeriesDetailPage(
             client: widget.client, item: item, profile: widget.profile),
@@ -3502,7 +4057,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
 
   Future<void> _showEpg(XtreamItem item) async {
     final outerContext = context;
-    final epgFuture = widget.client.shortEpg(item.id);
+    final epgFuture =
+        item.epgId.isNotEmpty ? m3uEpg(item.epgId) : widget.client.shortEpg(item.id);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -3577,8 +4133,11 @@ class _CatalogSectionState extends State<_CatalogSection> {
     final visible = _visible;
     final width = MediaQuery.of(context).size.width;
     final isLive = widget.type == 'live';
-    final columns =
-        width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3));
+    final columns = width > 1600
+        ? 9
+        : (width > 1300
+            ? 8
+            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3))));
     return Column(
       children: [
         Padding(
@@ -3838,7 +4397,11 @@ class _EpgPageState extends State<_EpgPage> {
   final Map<String, Future<List<EpgEntry>>> _futures =
       <String, Future<List<EpgEntry>>>{};
   Future<List<EpgEntry>> _epgFor(XtreamItem ch) =>
-      _futures.putIfAbsent(ch.id, () => widget.client.shortEpg(ch.id));
+      _futures.putIfAbsent(
+          ch.id,
+          () => ch.epgId.isNotEmpty
+              ? m3uEpg(ch.epgId)
+              : widget.client.shortEpg(ch.id));
 
   @override
   Widget build(BuildContext context) {
@@ -4336,7 +4899,7 @@ class _MediaSectionState extends State<_MediaSection> {
       );
       final path = result?.files.single.path;
       if (path == null || path.isEmpty) return;
-      final name = path.split('/').last;
+      final name = path.split(RegExp(r'[\\/]')).last;
       _play(path, name);
     } catch (_) {
       if (!mounted) return;
@@ -4479,8 +5042,11 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
       );
     }
     final width = MediaQuery.of(context).size.width;
-    final columns =
-        width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3));
+    final columns = width > 1600
+        ? 9
+        : (width > 1300
+            ? 8
+            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3))));
     return RefreshIndicator(
       onRefresh: _load,
       child: GridView.builder(
@@ -4501,7 +5067,7 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
                 borderRadius: BorderRadius.circular(14)),
             child: InkWell(
               onTap: () {
-                if (item.type == 'series') {
+                if (item.type == 'series' && item.directUrl.isEmpty) {
                   Navigator.of(context).push(MaterialPageRoute(
                     builder: (_) => _SeriesDetailPage(
                         client: widget.client,
