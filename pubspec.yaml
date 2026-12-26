@@ -1,7 +1,7 @@
 name: smakovic_tv
 description: Smakovic TV - legal free Arabic channels with official live streams.
 publish_to: 'none'
-version: 1.1.1+5
+version: 1.2.0+7
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -13,6 +13,7 @@ dependencies:
   shared_preferences: ^2.3.2
   file_picker: ^8.1.2
   wakelock_plus: ^1.2.8
+  fvp: ^0.37.3
 
 dev_dependencies:
   flutter_test:
