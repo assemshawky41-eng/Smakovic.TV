@@ -4000,7 +4000,7 @@ class _MediaSectionState extends State<_MediaSection> {
 class _FavoritesSection extends StatefulWidget {
   final XtreamClient client;
   final String profile;
-  const _FavoritesSection({required this.client, required this.profile});
+  const _FavoritesSection({super.key, required this.client, required this.profile});
   @override
   State<_FavoritesSection> createState() => _FavoritesSectionState();
 }
