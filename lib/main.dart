@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,7 +13,9 @@ import 'package:video_player/video_player.dart';
 // منشور من القناة نفسها. باقي القنوات معروضة بترددها على نايل سات ومتعلمة
 // "غير متاحة أونلاين" لأن بثها الرسمي على منصاتها الخاصة أو الرسيفر فقط.
 // مفيش أي روابط IPTV مقرصنة في التطبيق. المستخدم يقدر يستورد قائمة M3U
-// بتاعته هو (اشتراكه الشخصي) من «قائمتي M3U» وبتتحفظ على جهازه بس.
+// بتاعته هو (اشتراكه الشخصي) من «قائمتي M3U»، أو يدخل بيانات اشتراكه
+// Xtream Codes بنفسه من «IPTV اشتراكي» (قنوات/أفلام/مسلسلات/EPG)،
+// وكل ده بيتحفظ على جهازه بس. مفيش أي سيرفر أو حساب جاهز في الكود.
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -618,7 +622,7 @@ class _HomePageState extends State<HomePage> {
   void _open(Channel ch) {
     if (ch.playable) {
       Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => PlayerPage(channel: ch)),
+        MaterialPageRoute(builder: (_) => PlayerPage(playable: Playable.fromChannel(ch))),
       );
     } else {
       showDialog<void>(
@@ -665,7 +669,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   Text('Smakovic TV 📺',
                       style: TextStyle(fontWeight: FontWeight.w900)),
-                  Text('قنوات مجانية قانونية • بث رسمي مباشر',
+                  Text('قنوات مجانية قانونية • IPTV باشتراكك',
                       style: TextStyle(fontSize: 12, color: Colors.white70)),
                 ],
               ),
@@ -673,6 +677,13 @@ class _HomePageState extends State<HomePage> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'IPTV اشتراكي',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const IptvPage()),
+            ),
+            icon: const Icon(Icons.satellite_alt),
+          ),
           IconButton(
             tooltip: 'قائمتي M3U',
             onPressed: _openMyList,
@@ -782,6 +793,16 @@ class _HomePageState extends State<HomePage> {
               children: [
                 Expanded(
                   child: FilledButton.icon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const IptvPage()),
+                    ),
+                    icon: const Icon(Icons.satellite_alt),
+                    label: const Text('IPTV اشتراكي 📡'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.tonalIcon(
                     onPressed: _openMyList,
                     icon: const Icon(Icons.folder_open),
                     label: Text(_userChannels.isEmpty
@@ -942,8 +963,8 @@ class _HomePageState extends State<HomePage> {
 }
 
 class PlayerPage extends StatefulWidget {
-  final Channel channel;
-  const PlayerPage({super.key, required this.channel});
+  final Playable playable;
+  const PlayerPage({super.key, required this.playable});
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
@@ -954,6 +975,14 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _error;
   bool _showControls = true;
   Timer? _hideTimer;
+  List<HlsVariant> _variants = <HlsVariant>[];
+  String _qualityLabel = 'تلقائي (أعلى جودة)';
+  double _speed = 1.0;
+  DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _resumed = false;
+
+  Playable get _p => widget.playable;
 
   @override
   void initState() {
@@ -963,24 +992,73 @@ class _PlayerPageState extends State<PlayerPage> {
       DeviceOrientation.landscapeRight,
       DeviceOrientation.portraitUp,
     ]);
-    _start();
+    _start(_p.url);
+    _loadVariants();
   }
 
-  Future<void> _start() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _loadVariants() async {
+    if (!_p.url.contains('.m3u8')) return;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await client.getUrl(Uri.parse(_p.url));
+      request.headers.set(HttpHeaders.userAgentHeader, 'SmakovicTV/1.1');
+      final response =
+          await request.close().timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) return;
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 15));
+      final variants = parseHlsVariants(body, _p.url);
+      if (mounted && variants.length > 1) {
+        setState(() => _variants = variants);
+      }
+    } catch (_) {
+      // الجودة التلقائية شغالة من غير قائمة مستويات.
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _start(String url, {Duration? seekTo}) async {
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     final old = _controller;
-    final controller = VideoPlayerController.networkUrl(
-      Uri.parse(widget.channel.stream!),
-      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
-    );
+    final controller = _p.isFile
+        ? VideoPlayerController.file(File(_p.filePath),
+            videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false))
+        : VideoPlayerController.networkUrl(
+            Uri.parse(url),
+            videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+          );
     _controller = controller;
+    controller.addListener(_onTick);
     await old?.dispose();
     try {
-      await controller.initialize().timeout(const Duration(seconds: 30));
+      await controller.initialize().timeout(const Duration(seconds: 35));
       await controller.setLooping(false);
+      await controller.setPlaybackSpeed(_speed);
+      // استئناف الأفلام والحلقات من مكان ما وقف.
+      Duration? target = seekTo;
+      if (target == null && !_resumed && _p.resumeKey != null) {
+        final prefs = await SharedPreferences.getInstance();
+        final ms = prefs.getInt('resume_${_p.resumeKey}') ?? 0;
+        final dur = controller.value.duration;
+        if (ms > 10000 &&
+            dur.inMilliseconds > 0 &&
+            ms < dur.inMilliseconds - 15000) {
+          target = Duration(milliseconds: ms);
+        }
+      }
+      _resumed = true;
+      if (target != null && target > Duration.zero) {
+        await controller.seekTo(target);
+      }
       await controller.play();
       if (!mounted) return;
       setState(() => _loading = false);
@@ -989,13 +1067,52 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        final streamUrl = widget.channel.stream ?? '';
-        _error = streamUrl.contains('example.com')
-            ? 'الرابط ده وهمي تجريبي (example.com) ومش رابط بث حقيقي.\nحط رابط قناتك الحقيقي من اشتراكك مكان الرابط الوهمي في ملف M3U.'
-            : (widget.channel.isUser
-                ? 'البث ما اشتغلش دلوقتي. اتأكد إن رابط القناة في قائمتك شغال وإن اشتراكك لسه ساري، وبعدين حاول تاني.'
-                : 'البث ما اشتغلش دلوقتي. ممكن يكون مقيد في بلدك أو الرابط اتغير.');
+        _error = _errorText(url);
       });
+    }
+  }
+
+  String _errorText(String url) {
+    if (url.contains('example.com')) {
+      return 'الرابط ده وهمي تجريبي (example.com) ومش رابط بث حقيقي.\nحط رابط قناتك الحقيقي من اشتراكك مكان الرابط الوهمي في ملف M3U.';
+    }
+    final lower = url.toLowerCase();
+    for (final ext in const ['.avi', '.mkv', '.mov', '.flac', '.wmv']) {
+      if (lower.contains(ext)) {
+        return 'الصيغة دي (${ext.substring(1).toUpperCase()}) ممكن ما تكونش مدعومة على جهازك.\nجرّب نسخة MP4 أو بث HLS، أو شغّلها على جهاز تاني.';
+      }
+    }
+    if (_p.isLive) {
+      return 'البث ما اشتغلش دلوقتي. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني.';
+    }
+    return 'الملف ما اشتغلش دلوقتي. ممكن الصيغة مش مدعومة على الجهاز أو الرابط واقف. حاول تاني أو جرّب صيغة تانية.';
+  }
+
+  void _onTick() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final nowUi = DateTime.now();
+    if (mounted &&
+        _showControls &&
+        nowUi.difference(_lastTickUi).inMilliseconds >= 500) {
+      _lastTickUi = nowUi;
+      setState(() {});
+    }
+    // حفظ مكان الوقوف كل ٥ ثواني للأفلام والحلقات.
+    if (_p.resumeKey != null && c.value.isPlaying) {
+      final now = DateTime.now();
+      if (now.difference(_lastResumeSave).inSeconds >= 5) {
+        _lastResumeSave = now;
+        final pos = c.value.position.inMilliseconds;
+        final dur = c.value.duration.inMilliseconds;
+        SharedPreferences.getInstance().then((prefs) {
+          if (dur > 0 && pos > dur - 15000) {
+            prefs.remove('resume_${_p.resumeKey}');
+          } else if (pos > 5000) {
+            prefs.setInt('resume_${_p.resumeKey}', pos);
+          }
+        });
+      }
     }
   }
 
@@ -1011,10 +1128,138 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_showControls) _armHide();
   }
 
+  Future<void> _seekBy(int seconds) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    var target = c.value.position + Duration(seconds: seconds);
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > c.value.duration) target = c.value.duration;
+    await c.seekTo(target);
+    if (mounted) setState(() {});
+    _armHide();
+  }
+
+  String _fmtDur(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+
+  Future<void> _pickQuality() async {
+    if (_variants.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text(
+                'البث ده مستوى جودة واحد، والمشغل شغال بأعلى جودة متاحة منه')),
+      );
+      return;
+    }
+    final picked = await showModalBottomSheet<Object>(
+      context: context,
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.all(14),
+        children: [
+          const Text('جودة البث 🎚️',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+          ListTile(
+            leading: const Icon(Icons.auto_awesome),
+            title: const Text('تلقائي (أعلى جودة حسب النت)'),
+            trailing: _qualityLabel.startsWith('تلقائي')
+                ? const Icon(Icons.check, color: Color(0xFF22C55E))
+                : null,
+            onTap: () => Navigator.pop(ctx, 'auto'),
+          ),
+          for (final v in _variants)
+            ListTile(
+              leading: const Icon(Icons.hd),
+              title: Text(v.label),
+              trailing: _qualityLabel == v.label
+                  ? const Icon(Icons.check, color: Color(0xFF22C55E))
+                  : null,
+              onTap: () => Navigator.pop(ctx, v),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || picked == null) return;
+    final pos = _controller?.value.position;
+    if (picked == 'auto') {
+      setState(() => _qualityLabel = 'تلقائي (أعلى جودة)');
+      await _start(_p.url, seekTo: _p.isLive ? null : pos);
+    } else if (picked is HlsVariant) {
+      setState(() => _qualityLabel = picked.label);
+      await _start(picked.url, seekTo: _p.isLive ? null : pos);
+    }
+  }
+
+  Future<void> _pickSpeed() async {
+    final speeds = <double>[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    final picked = await showModalBottomSheet<double>(
+      context: context,
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.all(14),
+        children: [
+          const Text('سرعة التشغيل ⏩',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+          for (final s in speeds)
+            ListTile(
+              title: Text(s == 1.0 ? 'عادية 1x' : '${s}x'),
+              trailing: _speed == s
+                  ? const Icon(Icons.check, color: Color(0xFF22C55E))
+                  : null,
+              onTap: () => Navigator.pop(ctx, s),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _speed = picked);
+    await _controller?.setPlaybackSpeed(picked);
+    _armHide();
+  }
+
+  void _tracksInfo() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('الصوت والترجمة 🔊'),
+        content: const Text(
+          'لو البث أو الملف فيه أكتر من مسار صوت أو ترجمة مدمجة، مشغل الجهاز بيختار المسار الافتراضي تلقائيًا.\n\n'
+          'اختيار مسار معين يدويًا مش متاح في مشغل أندرويد الأساسي اللي البرنامج بيستخدمه، فلو الترجمة مش ظاهرة فهي غالبًا مش مدمجة في البث نفسه.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('تمام'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _hideTimer?.cancel();
-    _controller?.dispose();
+    final c = _controller;
+    if (_p.resumeKey != null &&
+        c != null &&
+        c.value.isInitialized &&
+        c.value.position.inMilliseconds > 5000) {
+      final pos = c.value.position.inMilliseconds;
+      final dur = c.value.duration.inMilliseconds;
+      SharedPreferences.getInstance().then((prefs) {
+        if (dur > 0 && pos > dur - 15000) {
+          prefs.remove('resume_${_p.resumeKey}');
+        } else {
+          prefs.setInt('resume_${_p.resumeKey}', pos);
+        }
+      });
+    }
+    c?.removeListener(_onTick);
+    c?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     super.dispose();
   }
@@ -1023,10 +1268,19 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget build(BuildContext context) {
     final controller = _controller;
     final ready = controller != null && controller.value.isInitialized;
+    final duration = ready ? controller.value.duration : Duration.zero;
+    final position = ready ? controller.value.position : Duration.zero;
+    final isVod = !_p.isLive && duration > Duration.zero;
     return Scaffold(
       backgroundColor: Colors.black,
       body: GestureDetector(
         onTap: _toggleControls,
+        onDoubleTapDown: (details) {
+          if (!isVod) return;
+          final width = MediaQuery.of(context).size.width;
+          // في RTL: اليمين تقديم والشمال تأخير.
+          _seekBy(details.globalPosition.dx > width / 2 ? 10 : -10);
+        },
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -1046,7 +1300,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   children: [
                     CircularProgressIndicator(),
                     SizedBox(height: 14),
-                    Text('بيحمّل البث المباشر…'),
+                    Text('بيحمّل…'),
                   ],
                 ),
               ),
@@ -1062,7 +1316,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       Text(_error!, textAlign: TextAlign.center),
                       const SizedBox(height: 16),
                       FilledButton.icon(
-                        onPressed: _start,
+                        onPressed: () => _start(_p.url),
                         icon: const Icon(Icons.refresh),
                         label: const Text('حاول تاني'),
                       ),
@@ -1094,21 +1348,23 @@ class _PlayerPageState extends State<PlayerPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(widget.channel.name,
+                            Text(_p.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                    fontSize: 20, fontWeight: FontWeight.w900)),
-                            Text(
-                                widget.channel.isUser
-                                    ? 'من قائمتك M3U 📂 • ${widget.channel.category}'
-                                    : 'بث رسمي مباشر • نايل سات ${widget.channel.freq}',
-                                style: const TextStyle(color: Colors.white70)),
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w900)),
+                            Text(_p.subtitle,
+                                style:
+                                    const TextStyle(color: Colors.white70)),
                           ],
                         ),
                       ),
-                      const Chip(
-                        label: Text('LIVE 🔴'),
-                        backgroundColor: Color(0xFF7F1D1D),
-                      ),
+                      if (_p.isLive)
+                        const Chip(
+                          label: Text('LIVE 🔴'),
+                          backgroundColor: Color(0xFF7F1D1D),
+                        ),
                     ],
                   ),
                 ),
@@ -1119,7 +1375,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 left: 0,
                 right: 0,
                 child: Container(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 26),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
                   decoration: const BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.bottomCenter,
@@ -1127,42 +1383,110 @@ class _PlayerPageState extends State<PlayerPage> {
                       colors: [Colors.black87, Colors.transparent],
                     ),
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      IconButton.filled(
-                        iconSize: 34,
-                        icon: Icon(controller.value.isPlaying
-                            ? Icons.pause
-                            : Icons.play_arrow),
-                        onPressed: () async {
-                          if (controller.value.isPlaying) {
-                            await controller.pause();
-                          } else {
-                            await controller.play();
-                          }
-                          if (mounted) setState(() {});
-                          _armHide();
-                        },
-                      ),
-                      const SizedBox(width: 14),
-                      IconButton.filledTonal(
-                        iconSize: 28,
-                        icon: const Icon(Icons.refresh),
-                        onPressed: _start,
-                      ),
-                      const SizedBox(width: 14),
-                      IconButton.filledTonal(
-                        iconSize: 28,
-                        icon: Icon(controller.value.volume == 0
-                            ? Icons.volume_off
-                            : Icons.volume_up),
-                        onPressed: () async {
-                          await controller
-                              .setVolume(controller.value.volume == 0 ? 1 : 0);
-                          if (mounted) setState(() {});
-                          _armHide();
-                        },
+                      if (isVod)
+                        Row(
+                          children: [
+                            Text(_fmtDur(position),
+                                style:
+                                    const TextStyle(color: Colors.white70)),
+                            Expanded(
+                              child: Slider(
+                                value: position.inMilliseconds
+                                    .clamp(0, duration.inMilliseconds)
+                                    .toDouble(),
+                                max: duration.inMilliseconds.toDouble(),
+                                onChanged: (v) async {
+                                  await controller.seekTo(
+                                      Duration(milliseconds: v.toInt()));
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                            ),
+                            Text(_fmtDur(duration),
+                                style:
+                                    const TextStyle(color: Colors.white70)),
+                          ],
+                        ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (isVod)
+                            IconButton.filledTonal(
+                              iconSize: 26,
+                              tooltip: 'تأخير ١٠ ثواني',
+                              icon: const Icon(Icons.replay_10),
+                              onPressed: () => _seekBy(-10),
+                            ),
+                          const SizedBox(width: 10),
+                          IconButton.filled(
+                            iconSize: 34,
+                            icon: Icon(controller.value.isPlaying
+                                ? Icons.pause
+                                : Icons.play_arrow),
+                            onPressed: () async {
+                              if (controller.value.isPlaying) {
+                                await controller.pause();
+                              } else {
+                                await controller.play();
+                              }
+                              if (mounted) setState(() {});
+                              _armHide();
+                            },
+                          ),
+                          const SizedBox(width: 10),
+                          if (isVod)
+                            IconButton.filledTonal(
+                              iconSize: 26,
+                              tooltip: 'تقديم ١٠ ثواني',
+                              icon: const Icon(Icons.forward_10),
+                              onPressed: () => _seekBy(10),
+                            ),
+                          const SizedBox(width: 10),
+                          IconButton.filledTonal(
+                            iconSize: 24,
+                            tooltip: 'إعادة تحميل',
+                            icon: const Icon(Icons.refresh),
+                            onPressed: () => _start(_p.url),
+                          ),
+                          const SizedBox(width: 10),
+                          IconButton.filledTonal(
+                            iconSize: 24,
+                            tooltip: 'كتم الصوت',
+                            icon: Icon(controller.value.volume == 0
+                                ? Icons.volume_off
+                                : Icons.volume_up),
+                            onPressed: () async {
+                              await controller.setVolume(
+                                  controller.value.volume == 0 ? 1 : 0);
+                              if (mounted) setState(() {});
+                              _armHide();
+                            },
+                          ),
+                          const SizedBox(width: 10),
+                          IconButton.filledTonal(
+                            iconSize: 24,
+                            tooltip: 'الجودة',
+                            icon: const Icon(Icons.hd),
+                            onPressed: _pickQuality,
+                          ),
+                          const SizedBox(width: 10),
+                          IconButton.filledTonal(
+                            iconSize: 24,
+                            tooltip: 'السرعة',
+                            icon: const Icon(Icons.speed),
+                            onPressed: _pickSpeed,
+                          ),
+                          const SizedBox(width: 10),
+                          IconButton.filledTonal(
+                            iconSize: 24,
+                            tooltip: 'الصوت والترجمة',
+                            icon: const Icon(Icons.subtitles),
+                            onPressed: _tracksInfo,
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -1425,6 +1749,2380 @@ class _M3uImportPageState extends State<M3uImportPage> {
             style: TextStyle(color: Colors.white54, height: 1.5),
           ),
         ],
+      ),
+    );
+  }
+}
+
+
+// ============================================================
+// IPTV باشتراك المستخدم نفسه (Xtream Codes) + مركز ميديا
+// مفيش أي سيرفر أو حساب جاهز في الكود. المستخدم يدخل بيانات
+// اشتراكه بنفسه، وبتتحفظ على جهازه بس (shared_preferences).
+// ============================================================
+
+const String _kXtServerKey = 'xt_server';
+const String _kXtUserKey = 'xt_user';
+const String _kXtPassKey = 'xt_pass';
+const String _kXtProfileKey = 'xt_profile';
+const String _kXtProfilesKey = 'xt_profiles';
+const String _kKidsPinKey = 'kids_pin';
+const String _kKidsOnKey = 'kids_on';
+const String _kMediaRecentKey = 'media_recent_links';
+
+/// أي حاجة قابلة للتشغيل في المشغل الموحد.
+class Playable {
+  final String name;
+  final String url;
+  final String subtitle;
+  final bool isLive;
+  final String? resumeKey; // للأفلام والحلقات: استئناف من مكان ما وقف
+  final String? poster;
+  const Playable({
+    required this.name,
+    required this.url,
+    this.subtitle = '',
+    this.isLive = true,
+    this.resumeKey,
+    this.poster,
+  });
+  bool get isFile => url.startsWith('/') || url.startsWith('file://');
+  String get filePath => url.startsWith('file://') ? url.substring(7) : url;
+  factory Playable.fromChannel(Channel ch) => Playable(
+        name: ch.name,
+        url: ch.stream ?? '',
+        subtitle: ch.isUser
+            ? 'من قائمتك M3U 📂 • ${ch.category}'
+            : 'بث رسمي مباشر • نايل سات ${ch.freq}',
+        isLive: true,
+        poster: ch.logo,
+      );
+}
+
+/// مستوى جودة في بث HLS (من ملف master m3u8).
+class HlsVariant {
+  final String label;
+  final String url;
+  final int bandwidth;
+  const HlsVariant(this.label, this.url, this.bandwidth);
+}
+
+/// قراءة مستويات الجودة من ملف HLS الرئيسي. روابط نسبية بتتحل
+/// على رابط الملف نفسه. لو مفيش مستويات بترجع قائمة فاضية.
+List<HlsVariant> parseHlsVariants(String text, String baseUrl) {
+  final out = <HlsVariant>[];
+  final base = Uri.tryParse(baseUrl);
+  int? pendingBandwidth;
+  String? pendingResolution;
+  for (final raw in text.split(RegExp(r'\r?\n'))) {
+    final line = raw.trim();
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      final bw = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+      final res = RegExp(r'RESOLUTION=([0-9xX]+)').firstMatch(line);
+      pendingBandwidth = bw == null ? null : int.tryParse(bw.group(1)!);
+      pendingResolution = res?.group(1);
+      continue;
+    }
+    if (line.isEmpty || line.startsWith('#')) continue;
+    if (pendingBandwidth == null && pendingResolution == null) continue;
+    final uri = Uri.tryParse(line);
+    if (uri == null) continue;
+    final resolved =
+        uri.hasScheme ? line : (base?.resolve(line).toString() ?? line);
+    final height = pendingResolution?.split(RegExp('[xX]')).last;
+    final mbps = pendingBandwidth == null
+        ? ''
+        : ' • ${(pendingBandwidth / 1000000).toStringAsFixed(1)} Mbps';
+    out.add(HlsVariant(
+      height == null || height.isEmpty ? 'جودة$mbps' : '${height}p$mbps',
+      resolved,
+      pendingBandwidth ?? 0,
+    ));
+    pendingBandwidth = null;
+    pendingResolution = null;
+  }
+  out.sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
+  return out;
+}
+
+class XtreamCreds {
+  final String server;
+  final String user;
+  final String pass;
+  const XtreamCreds(this.server, this.user, this.pass);
+
+  /// تظبيط رابط السيرفر اللي المستخدم كتبه بأي شكل شائع.
+  static String normalizeServer(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return s;
+    if (!s.contains('://')) s = 'http://$s';
+    final uri = Uri.tryParse(s);
+    if (uri == null || uri.host.isEmpty) return s;
+    var path = uri.path;
+    for (final suffix in const [
+      '/player_api.php',
+      '/get.php',
+      '/xmltv.php',
+    ]) {
+      if (path.toLowerCase().endsWith(suffix)) {
+        path = path.substring(0, path.length - suffix.length);
+      }
+    }
+    if (path.endsWith('/')) path = path.substring(0, path.length - 1);
+    final port = uri.hasPort ? ':${uri.port}' : '';
+    return '${uri.scheme}://${uri.host}$port$path';
+  }
+}
+
+class XtreamCategory {
+  final String id;
+  final String name;
+  const XtreamCategory(this.id, this.name);
+}
+
+class XtreamItem {
+  final String id;
+  final String name;
+  final String image;
+  final String categoryId;
+  final String type; // live | movie | series | episode | media
+  final String ext;
+  final String rating;
+  final String plot;
+  final String duration;
+  final String directUrl; // للحلقات وروابط الميديا المباشرة
+  const XtreamItem({
+    required this.id,
+    required this.name,
+    this.image = '',
+    this.categoryId = '',
+    required this.type,
+    this.ext = '',
+    this.rating = '',
+    this.plot = '',
+    this.duration = '',
+    this.directUrl = '',
+  });
+  String get favKey => '$type|$id|$name';
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'name': name,
+        'image': image,
+        'categoryId': categoryId,
+        'type': type,
+        'ext': ext,
+        'rating': rating,
+        'plot': plot,
+        'duration': duration,
+        'directUrl': directUrl,
+      };
+  static XtreamItem fromJson(Map<String, dynamic> m) => XtreamItem(
+        id: (m['id'] ?? '').toString(),
+        name: (m['name'] ?? '').toString(),
+        image: (m['image'] ?? '').toString(),
+        categoryId: (m['categoryId'] ?? '').toString(),
+        type: (m['type'] ?? 'live').toString(),
+        ext: (m['ext'] ?? '').toString(),
+        rating: (m['rating'] ?? '').toString(),
+        plot: (m['plot'] ?? '').toString(),
+        duration: (m['duration'] ?? '').toString(),
+        directUrl: (m['directUrl'] ?? '').toString(),
+      );
+}
+
+class EpgEntry {
+  final String title;
+  final DateTime? start;
+  final DateTime? end;
+  final String desc;
+  const EpgEntry(this.title, this.start, this.end, this.desc);
+  bool get isNow {
+    final now = DateTime.now();
+    return start != null &&
+        end != null &&
+        !now.isBefore(start!) &&
+        now.isBefore(end!);
+  }
+
+  double get progress {
+    if (start == null || end == null) return 0;
+    final total = end!.difference(start!).inSeconds;
+    if (total <= 0) return 0;
+    final done = DateTime.now().difference(start!).inSeconds;
+    return (done / total).clamp(0.0, 1.0);
+  }
+}
+
+String _maybeBase64(String s) {
+  final t = s.trim();
+  if (t.isEmpty) return t;
+  // عناوين EPG في Xtream غالبًا Base64.
+  if (t.length % 4 == 0 &&
+      RegExp(r'^[A-Za-z0-9+/=]+$').hasMatch(t) &&
+      !t.contains(' ')) {
+    try {
+      final decoded = utf8.decode(base64.decode(t));
+      if (decoded.trim().isNotEmpty &&
+          !decoded.contains('\uFFFD')) {
+        return decoded.trim();
+      }
+    } catch (_) {}
+  }
+  return t;
+}
+
+List<EpgEntry> parseEpgList(Object? raw) {
+  final out = <EpgEntry>[];
+  if (raw is! List) return out;
+  for (final e in raw) {
+    if (e is! Map) continue;
+    DateTime? parseTs(Object? v) {
+      final n = int.tryParse((v ?? '').toString());
+      if (n != null && n > 0) {
+        return DateTime.fromMillisecondsSinceEpoch(n * 1000);
+      }
+      return DateTime.tryParse((v ?? '').toString());
+    }
+
+    out.add(EpgEntry(
+      _maybeBase64((e['title'] ?? '').toString()),
+      parseTs(e['start_timestamp'] ?? e['start']),
+      parseTs(e['stop_timestamp'] ?? e['end']),
+      _maybeBase64((e['description'] ?? '').toString()),
+    ));
+  }
+  out.sort((a, b) => (a.start ?? DateTime(2100))
+      .compareTo(b.start ?? DateTime(2100)));
+  return out;
+}
+
+/// تحويل قائمة Xtream الخام لعناصر (بيشتغل في isolate للقوائم الكبيرة).
+List<Map<String, dynamic>> _parseXtreamItems(Map<String, String> args) {
+  final type = args['type'] ?? 'live';
+  Object? decoded;
+  try {
+    decoded = jsonDecode(args['body'] ?? '');
+  } catch (_) {
+    return <Map<String, dynamic>>[];
+  }
+  if (decoded is! List) return <Map<String, dynamic>>[];
+  final out = <Map<String, dynamic>>[];
+  for (final e in decoded) {
+    if (e is! Map) continue;
+    final id = (e['stream_id'] ?? e['series_id'] ?? '').toString();
+    final name = (e['name'] ?? '').toString().trim();
+    if (id.isEmpty || name.isEmpty) continue;
+    out.add(<String, dynamic>{
+      'id': id,
+      'name': name,
+      'image': (e['stream_icon'] ?? e['cover'] ?? '').toString(),
+      'categoryId': (e['category_id'] ?? '').toString(),
+      'type': type,
+      'ext': (e['container_extension'] ?? '').toString(),
+      'rating': (e['rating'] ?? '').toString(),
+      'plot': (e['plot'] ?? '').toString(),
+      'duration': '',
+      'directUrl': '',
+    });
+    if (out.length >= 30000) break;
+  }
+  return out;
+}
+
+List<Map<String, dynamic>> _parseXtreamCategories(String body) {
+  Object? decoded;
+  try {
+    decoded = jsonDecode(body);
+  } catch (_) {
+    return <Map<String, dynamic>>[];
+  }
+  if (decoded is! List) return <Map<String, dynamic>>[];
+  final out = <Map<String, dynamic>>[];
+  for (final e in decoded) {
+    if (e is! Map) continue;
+    final id = (e['category_id'] ?? '').toString();
+    final name = (e['category_name'] ?? '').toString().trim();
+    if (id.isEmpty || name.isEmpty) continue;
+    out.add(<String, dynamic>{'id': id, 'name': name});
+  }
+  return out;
+}
+
+class XtreamClient {
+  final XtreamCreds creds;
+  const XtreamClient(this.creds);
+
+  Uri _apiUri(String? action, [Map<String, String>? extra]) {
+    final params = <String, String>{
+      'username': creds.user,
+      'password': creds.pass,
+      if (action != null) 'action': action,
+      ...?extra,
+    };
+    return Uri.parse('${creds.server}/player_api.php')
+        .replace(queryParameters: params);
+  }
+
+  Future<String> _getBody(Uri uri) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.userAgentHeader, 'SmakovicTV/1.1');
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final response =
+          await request.close().timeout(const Duration(seconds: 45));
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      return await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 60));
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// التأكد من الاشتراك: بيرجع تاريخ الانتهاء لو موجود.
+  Future<String?> authenticate() async {
+    final body = await _getBody(_apiUri(null));
+    final decoded = jsonDecode(body);
+    if (decoded is Map && decoded['user_info'] is Map) {
+      final info = decoded['user_info'] as Map;
+      final auth = (info['auth'] ?? '').toString();
+      if (auth != '1') {
+        throw const FormatException('auth failed');
+      }
+      final exp = int.tryParse((info['exp_date'] ?? '').toString());
+      if (exp != null && exp > 0) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(exp * 1000);
+        return '${dt.year}/${dt.month.toString().padLeft(2, '0')}/${dt.day.toString().padLeft(2, '0')}';
+      }
+      return null;
+    }
+    throw const FormatException('bad auth response');
+  }
+
+  Future<List<XtreamCategory>> categories(String type) async {
+    final action = type == 'live'
+        ? 'get_live_categories'
+        : type == 'movie'
+            ? 'get_vod_categories'
+            : 'get_series_categories';
+    final body = await _getBody(_apiUri(action));
+    final maps = await compute(_parseXtreamCategories, body);
+    return maps
+        .map((m) => XtreamCategory(
+            (m['id'] ?? '').toString(), (m['name'] ?? '').toString()))
+        .toList();
+  }
+
+  Future<List<XtreamItem>> items(String type) async {
+    final action = type == 'live'
+        ? 'get_live_streams'
+        : type == 'movie'
+            ? 'get_vod_streams'
+            : 'get_series';
+    final body = await _getBody(_apiUri(action));
+    final maps =
+        await compute(_parseXtreamItems, {'body': body, 'type': type});
+    return maps.map(XtreamItem.fromJson).toList();
+  }
+
+  Future<Map<String, dynamic>> seriesInfo(String seriesId) async {
+    final body = await _getBody(
+        _apiUri('get_series_info', {'series_id': seriesId}));
+    final decoded = jsonDecode(body);
+    if (decoded is Map<String, dynamic>) return decoded;
+    if (decoded is Map) return decoded.cast<String, dynamic>();
+    return <String, dynamic>{};
+  }
+
+  Future<List<EpgEntry>> shortEpg(String streamId) async {
+    final body = await _getBody(_apiUri(
+        'get_short_epg', {'stream_id': streamId, 'limit': '8'}));
+    final decoded = jsonDecode(body);
+    if (decoded is Map) return parseEpgList(decoded['epg_listings']);
+    return <EpgEntry>[];
+  }
+
+  String streamUrl(XtreamItem item) {
+    if (item.directUrl.isNotEmpty) return item.directUrl;
+    final u = Uri.encodeComponent(creds.user);
+    final p = Uri.encodeComponent(creds.pass);
+    switch (item.type) {
+      case 'movie':
+        final ext = item.ext.isEmpty ? 'mp4' : item.ext;
+        return '${creds.server}/movie/$u/$p/${item.id}.$ext';
+      case 'series':
+        final ext = item.ext.isEmpty ? 'mp4' : item.ext;
+        return '${creds.server}/series/$u/$p/${item.id}.$ext';
+      default:
+        // HLS عشان الجودة تتظبط تلقائيًا على أعلى مستوى متاح.
+        return '${creds.server}/live/$u/$p/${item.id}.m3u8';
+    }
+  }
+
+  String episodeUrl(String episodeId, String ext) {
+    final u = Uri.encodeComponent(creds.user);
+    final p = Uri.encodeComponent(creds.pass);
+    final e = ext.isEmpty ? 'mp4' : ext;
+    return '${creds.server}/series/$u/$p/$episodeId.$e';
+  }
+}
+
+bool _isKidsText(String s) {
+  final t = s.toLowerCase();
+  return t.contains('kids') ||
+      t.contains('children') ||
+      t.contains('kid ') ||
+      t.contains('أطفال') ||
+      t.contains('اطفال') ||
+      t.contains('كرتون') ||
+      t.contains('cartoon');
+}
+
+String _fmtClock(DateTime? dt) {
+  if (dt == null) return '--:--';
+  return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+}
+
+/// صفحة IPTV الكاملة: رئيسية / قنوات / أفلام / مسلسلات / ميديا / مفضلة.
+/// كل قسم شاشة مستقلة بتصنيفاتها وبحثها.
+class IptvPage extends StatefulWidget {
+  const IptvPage({super.key});
+  @override
+  State<IptvPage> createState() => _IptvPageState();
+}
+
+class _IptvPageState extends State<IptvPage> {
+  XtreamCreds? _creds;
+  String? _expiry;
+  bool _loadingCreds = true;
+  int _tab = 0;
+  String _profile = 'الأساسي';
+  List<String> _profiles = <String>['الأساسي'];
+  bool _kidsOn = false;
+  String? _kidsPin;
+  String _liveCategoryHint = '';
+
+  final TextEditingController _serverCtl = TextEditingController();
+  final TextEditingController _userCtl = TextEditingController();
+  final TextEditingController _passCtl = TextEditingController();
+  bool _loggingIn = false;
+  String? _loginError;
+  bool _showPass = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSaved();
+  }
+
+  @override
+  void dispose() {
+    _serverCtl.dispose();
+    _userCtl.dispose();
+    _passCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSaved() async {
+    final prefs = await SharedPreferences.getInstance();
+    final server = prefs.getString(_kXtServerKey) ?? '';
+    final user = prefs.getString(_kXtUserKey) ?? '';
+    final pass = prefs.getString(_kXtPassKey) ?? '';
+    if (!mounted) return;
+    setState(() {
+      _profiles = prefs.getStringList(_kXtProfilesKey) ?? <String>['الأساسي'];
+      if (_profiles.isEmpty) _profiles = <String>['الأساسي'];
+      _profile = prefs.getString(_kXtProfileKey) ?? _profiles.first;
+      if (!_profiles.contains(_profile)) _profile = _profiles.first;
+      _kidsOn = prefs.getBool(_kKidsOnKey) ?? false;
+      _kidsPin = prefs.getString(_kKidsPinKey);
+      if (server.isNotEmpty && user.isNotEmpty && pass.isNotEmpty) {
+        _creds = XtreamCreds(server, user, pass);
+      }
+      _loadingCreds = false;
+    });
+  }
+
+  Future<void> _login() async {
+    final server = XtreamCreds.normalizeServer(_serverCtl.text);
+    final user = _userCtl.text.trim();
+    final pass = _passCtl.text.trim();
+    if (server.isEmpty || user.isEmpty || pass.isEmpty) {
+      setState(() => _loginError = 'املأ السيرفر واسم المستخدم وكلمة السر');
+      return;
+    }
+    setState(() {
+      _loggingIn = true;
+      _loginError = null;
+    });
+    try {
+      final creds = XtreamCreds(server, user, pass);
+      final expiry = await XtreamClient(creds).authenticate();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kXtServerKey, server);
+      await prefs.setString(_kXtUserKey, user);
+      await prefs.setString(_kXtPassKey, pass);
+      if (!mounted) return;
+      setState(() {
+        _creds = creds;
+        _expiry = expiry;
+        _tab = 0;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loginError =
+          'الدخول ما نجحش. اتأكد من رابط السيرفر واسم المستخدم وكلمة السر بتوع اشتراكك، وإن الاشتراك لسه ساري.');
+    } finally {
+      if (mounted) setState(() => _loggingIn = false);
+    }
+  }
+
+  Future<void> _logout() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تسجيل الخروج؟'),
+        content: const Text(
+            'هيتمسح السيرفر واسم المستخدم وكلمة السر من الجهاز ده بس.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('لأ')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('اخرج وامسح')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kXtServerKey);
+    await prefs.remove(_kXtUserKey);
+    await prefs.remove(_kXtPassKey);
+    if (!mounted) return;
+    setState(() {
+      _creds = null;
+      _expiry = null;
+      _tab = 0;
+    });
+  }
+
+  Future<void> _switchProfile(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kXtProfileKey, name);
+    if (mounted) setState(() => _profile = name);
+  }
+
+  Future<void> _addProfile() async {
+    final ctl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('بروفايل جديد 👤'),
+        content: TextField(
+          controller: ctl,
+          decoration: const InputDecoration(hintText: 'اسم البروفايل'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+            child: const Text('ضيف'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty || _profiles.contains(name)) return;
+    final prefs = await SharedPreferences.getInstance();
+    final updated = <String>[..._profiles, name];
+    await prefs.setStringList(_kXtProfilesKey, updated);
+    if (!mounted) return;
+    setState(() => _profiles = updated);
+    await _switchProfile(name);
+  }
+
+  Future<bool> _askPin(String title) async {
+    final ctl = TextEditingController();
+    final entered = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctl,
+          keyboardType: TextInputType.number,
+          obscureText: true,
+          maxLength: 4,
+          decoration: const InputDecoration(hintText: '٤ أرقام'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+            child: const Text('تمام'),
+          ),
+        ],
+      ),
+    );
+    return entered != null && entered == _kidsPin;
+  }
+
+  Future<void> _toggleKids() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!_kidsOn) {
+      if (_kidsPin == null || _kidsPin!.isEmpty) {
+        final ctl = TextEditingController();
+        final pin = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('وضع الأطفال 🧒'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                    'هيظهر محتوى الأطفال بس. حط رقم سري ٤ أرقام عشان تقدر تقفله بعدين.'),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: ctl,
+                  keyboardType: TextInputType.number,
+                  obscureText: true,
+                  maxLength: 4,
+                  decoration:
+                      const InputDecoration(hintText: 'الرقم السري'),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('إلغاء')),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+                child: const Text('شغّل وضع الأطفال'),
+              ),
+            ],
+          ),
+        );
+        if (pin == null || pin.length != 4) return;
+        await prefs.setString(_kKidsPinKey, pin);
+        _kidsPin = pin;
+      }
+      await prefs.setBool(_kKidsOnKey, true);
+      if (mounted) setState(() => _kidsOn = true);
+    } else {
+      final ok = await _askPin('اقفل وضع الأطفال 🔒');
+      if (!ok) return;
+      await prefs.setBool(_kKidsOnKey, false);
+      if (mounted) setState(() => _kidsOn = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loadingCreds) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    final creds = _creds;
+    if (creds == null) return _loginScreen();
+    final client = XtreamClient(creds);
+    final pages = <Widget>[
+      _IptvHome(
+        client: client,
+        profile: _profile,
+        kidsOn: _kidsOn,
+        expiry: _expiry,
+        onOpenTab: (tab, [String hint = '']) => setState(() {
+          _tab = tab;
+          _liveCategoryHint = hint;
+        }),
+      ),
+      _CatalogSection(
+        key: ValueKey('live-$_profile-$_kidsOn-$_liveCategoryHint'),
+        client: client,
+        type: 'live',
+        title: 'القنوات 📺',
+        profile: _profile,
+        kidsOn: _kidsOn,
+        initialCategory: _liveCategoryHint,
+      ),
+      _CatalogSection(
+        key: ValueKey('movie-$_profile-$_kidsOn'),
+        client: client,
+        type: 'movie',
+        title: 'الأفلام 🎬',
+        profile: _profile,
+        kidsOn: _kidsOn,
+      ),
+      _CatalogSection(
+        key: ValueKey('series-$_profile-$_kidsOn'),
+        client: client,
+        type: 'series',
+        title: 'المسلسلات 📺',
+        profile: _profile,
+        kidsOn: _kidsOn,
+      ),
+      const _MediaSection(),
+      _FavoritesSection(
+        key: ValueKey('fav-$_profile'),
+        client: client,
+        profile: _profile,
+      ),
+    ];
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: Text(_kidsOn ? 'Smakovic TV 🧒 أطفال' : 'IPTV اشتراكي 📡'),
+        actions: [
+          PopupMenuButton<String>(
+            tooltip: 'البروفايل',
+            icon: const Icon(Icons.account_circle),
+            onSelected: (v) {
+              if (v == '__add') {
+                _addProfile();
+              } else {
+                _switchProfile(v);
+              }
+            },
+            itemBuilder: (_) => <PopupMenuEntry<String>>[
+              for (final p in _profiles)
+                PopupMenuItem<String>(
+                  value: p,
+                  child: Text('${p == _profile ? '✅ ' : ''}$p'),
+                ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<String>(
+                  value: '__add', child: Text('➕ بروفايل جديد')),
+            ],
+          ),
+          IconButton(
+            tooltip: 'وضع الأطفال',
+            icon: Icon(_kidsOn ? Icons.lock : Icons.child_care),
+            onPressed: _toggleKids,
+          ),
+          IconButton(
+            tooltip: 'تسجيل الخروج',
+            icon: const Icon(Icons.logout),
+            onPressed: _logout,
+          ),
+        ],
+      ),
+      body: IndexedStack(index: _tab, children: pages),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (i) => setState(() => _tab = i),
+        destinations: const [
+          NavigationDestination(
+              icon: Icon(Icons.home), label: 'الرئيسية'),
+          NavigationDestination(
+              icon: Icon(Icons.live_tv), label: 'قنوات'),
+          NavigationDestination(
+              icon: Icon(Icons.movie), label: 'أفلام'),
+          NavigationDestination(
+              icon: Icon(Icons.video_library), label: 'مسلسلات'),
+          NavigationDestination(
+              icon: Icon(Icons.folder_open), label: 'ميديا'),
+          NavigationDestination(
+              icon: Icon(Icons.star), label: 'مفضلة'),
+        ],
+      ),
+    );
+  }
+
+  Widget _loginScreen() {
+    InputDecoration deco(String hint, IconData icon) => InputDecoration(
+          hintText: hint,
+          prefixIcon: Icon(icon),
+          filled: true,
+          fillColor: const Color(0xFF16213A),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(16),
+            borderSide: BorderSide.none,
+          ),
+        );
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('IPTV اشتراكي 📡'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(18),
+        children: [
+          const Icon(Icons.satellite_alt,
+              size: 64, color: Color(0xFF22C55E)),
+          const SizedBox(height: 12),
+          const Text(
+            'دخّل بيانات اشتراك IPTV بتاعك انت (Xtream Codes)\nوهتلاقي قنوات وأفلام ومسلسلات اشتراكك كلها هنا.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white70, height: 1.6),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'البيانات بتتحفظ على جهازك بس، والبرنامج مفيهوش أي سيرفر جاهز.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white54, fontSize: 12),
+          ),
+          if (_loginError != null) ...[
+            const SizedBox(height: 14),
+            Card(
+              color: const Color(0xFF7F1D1D),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(_loginError!),
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          TextField(
+            controller: _serverCtl,
+            keyboardType: TextInputType.url,
+            textDirection: TextDirection.ltr,
+            decoration: deco('رابط السيرفر  http://example-server:8080',
+                Icons.dns),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _userCtl,
+            textDirection: TextDirection.ltr,
+            decoration: deco('اسم المستخدم', Icons.person),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _passCtl,
+            obscureText: !_showPass,
+            textDirection: TextDirection.ltr,
+            decoration: deco('كلمة السر', Icons.lock).copyWith(
+              suffixIcon: IconButton(
+                icon: Icon(
+                    _showPass ? Icons.visibility_off : Icons.visibility),
+                onPressed: () => setState(() => _showPass = !_showPass),
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          FilledButton.icon(
+            onPressed: _loggingIn ? null : _login,
+            icon: _loggingIn
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : const Icon(Icons.login),
+            label: const Text('دخول ✅'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- تخزين المفضلة وآخر ما اتشاف (لكل بروفايل) ----------
+String _favPrefsKey(String profile) => 'xt_favs_$profile';
+String _recentPrefsKey(String profile) => 'xt_recent_$profile';
+
+Future<List<XtreamItem>> _loadStoredItems(String key) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getStringList(key) ?? <String>[];
+    return raw
+        .map((s) {
+          try {
+            final d = jsonDecode(s);
+            if (d is Map<String, dynamic>) return XtreamItem.fromJson(d);
+            if (d is Map) {
+              return XtreamItem.fromJson(d.cast<String, dynamic>());
+            }
+          } catch (_) {}
+          return null;
+        })
+        .whereType<XtreamItem>()
+        .toList();
+  } catch (_) {
+    return <XtreamItem>[];
+  }
+}
+
+Future<void> _saveStoredItems(String key, List<XtreamItem> items) async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setStringList(
+      key, items.map((e) => jsonEncode(e.toJson())).toList());
+}
+
+Future<void> _pushRecent(String profile, XtreamItem item) async {
+  final list = await _loadStoredItems(_recentPrefsKey(profile));
+  list.removeWhere((e) => e.favKey == item.favKey);
+  list.insert(0, item);
+  await _saveStoredItems(
+      _recentPrefsKey(profile), list.take(30).toList());
+}
+
+Future<bool> _toggleStoredFav(String profile, XtreamItem item) async {
+  final list = await _loadStoredItems(_favPrefsKey(profile));
+  final exists = list.any((e) => e.favKey == item.favKey);
+  if (exists) {
+    list.removeWhere((e) => e.favKey == item.favKey);
+  } else {
+    list.insert(0, item);
+  }
+  await _saveStoredItems(_favPrefsKey(profile), list.take(500).toList());
+  return !exists;
+}
+
+void _playXtream(
+  BuildContext context,
+  XtreamClient client,
+  XtreamItem item,
+  String profile, {
+  String subtitle = '',
+}) {
+  _pushRecent(profile, item);
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => PlayerPage(
+        playable: Playable(
+          name: item.name,
+          url: client.streamUrl(item),
+          subtitle: subtitle.isNotEmpty
+              ? subtitle
+              : (item.type == 'live'
+                  ? 'بث مباشر 📡'
+                  : item.type == 'movie'
+                      ? 'فيلم 🎬'
+                      : 'مسلسل 📺'),
+          isLive: item.type == 'live',
+          resumeKey:
+              item.type == 'live' ? null : 'xt_${item.type}_${item.id}',
+          poster: item.image.isEmpty ? null : item.image,
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _posterImage(String url, IconData fallback) {
+  if (url.isEmpty) {
+    return Container(
+      color: const Color(0xFF1E293B),
+      child: Icon(fallback, size: 44, color: Colors.white38),
+    );
+  }
+  return Image.network(
+    url,
+    fit: BoxFit.cover,
+    cacheWidth: 300,
+    errorBuilder: (_, __, ___) => Container(
+      color: const Color(0xFF1E293B),
+      child: Icon(fallback, size: 44, color: Colors.white38),
+    ),
+    loadingBuilder: (context, child, progress) =>
+        progress == null ? child : Container(color: const Color(0xFF1E293B)),
+  );
+}
+
+// ---------- الشاشة الرئيسية الغنية ----------
+class _IptvHome extends StatefulWidget {
+  final XtreamClient client;
+  final String profile;
+  final bool kidsOn;
+  final String? expiry;
+  final void Function(int tab, [String hint]) onOpenTab;
+  const _IptvHome({
+    required this.client,
+    required this.profile,
+    required this.kidsOn,
+    required this.expiry,
+    required this.onOpenTab,
+  });
+  @override
+  State<_IptvHome> createState() => _IptvHomeState();
+}
+
+class _IptvHomeState extends State<_IptvHome> {
+  List<XtreamItem> _recent = <XtreamItem>[];
+  List<XtreamItem> _favs = <XtreamItem>[];
+  List<XtreamCategory> _liveCats = <XtreamCategory>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(_IptvHome old) {
+    super.didUpdateWidget(old);
+    if (old.profile != widget.profile || old.kidsOn != widget.kidsOn) {
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    final recent = await _loadStoredItems(_recentPrefsKey(widget.profile));
+    final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
+    if (mounted) {
+      setState(() {
+        _recent = recent;
+        _favs = favs;
+      });
+    }
+    try {
+      final cats = await widget.client.categories('live');
+      if (mounted) setState(() => _liveCats = cats);
+    } catch (_) {}
+  }
+
+  Widget _row(String title, List<XtreamItem> items) {
+    if (items.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
+          child: Text(title,
+              style:
+                  const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+        ),
+        SizedBox(
+          height: 168,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            itemCount: items.length,
+            itemBuilder: (context, i) {
+              final item = items[i];
+              return SizedBox(
+                width: 112,
+                child: Card(
+                  color: const Color(0xFF16213A),
+                  clipBehavior: Clip.antiAlias,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  child: InkWell(
+                    onTap: () => _openItem(context, item),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _posterImage(
+                            item.image,
+                            item.type == 'live'
+                                ? Icons.live_tv
+                                : Icons.movie,
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Text(
+                            item.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _openItem(BuildContext context, XtreamItem item) {
+    if (item.type == 'series') {
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => _SeriesDetailPage(
+            client: widget.client, item: item, profile: widget.profile),
+      ));
+    } else if (item.type == 'movie') {
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => _MovieDetailPage(
+            client: widget.client, item: item, profile: widget.profile),
+      ));
+    } else {
+      _playXtream(context, widget.client, item, widget.profile);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cats = widget.kidsOn
+        ? _liveCats.where((c) => _isKidsText(c.name)).toList()
+        : _liveCats;
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+            child: Text(
+              widget.kidsOn ? 'أهلًا بيك 🧒' : 'أهلًا يا مدير 👋',
+              style:
+                  const TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              'بروفايل: ${widget.profile}'
+              '${widget.expiry == null ? '' : ' • الاشتراك لحد ${widget.expiry}'}',
+              style: const TextStyle(color: Colors.white60),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () => widget.onOpenTab(1),
+                    icon: const Icon(Icons.live_tv),
+                    label: const Text('قنوات'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => widget.onOpenTab(2),
+                    icon: const Icon(Icons.movie),
+                    label: const Text('أفلام'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => widget.onOpenTab(3),
+                    icon: const Icon(Icons.video_library),
+                    label: const Text('مسلسلات'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          _row('آخر ما اتشاف ▶️', _recent),
+          _row('المفضلة ⭐', _favs),
+          if (cats.isNotEmpty) ...[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 18, 16, 8),
+              child: Text('أقسام القنوات 📂',
+                  style:
+                      TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final c in cats.take(40))
+                    ActionChip(
+                      label: Text(c.name),
+                      onPressed: () => widget.onOpenTab(1, c.id),
+                    ),
+                ],
+              ),
+            ),
+          ],
+          if (_recent.isEmpty && _favs.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                'ابدأ من تبويب القنوات أو الأفلام أو المسلسلات تحت، وآخر ما تشوفه ومفضلتك هيظهروا هنا.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white60, height: 1.6),
+              ),
+            ),
+          const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- شاشة كتالوج مستقلة (قنوات / أفلام / مسلسلات) ----------
+class _CatalogSection extends StatefulWidget {
+  final XtreamClient client;
+  final String type;
+  final String title;
+  final String profile;
+  final bool kidsOn;
+  final String initialCategory;
+  const _CatalogSection({
+    super.key,
+    required this.client,
+    required this.type,
+    required this.title,
+    required this.profile,
+    required this.kidsOn,
+    this.initialCategory = '',
+  });
+  @override
+  State<_CatalogSection> createState() => _CatalogSectionState();
+}
+
+class _CatalogSectionState extends State<_CatalogSection> {
+  bool _loading = true;
+  String? _error;
+  List<XtreamCategory> _cats = <XtreamCategory>[];
+  List<XtreamItem> _items = <XtreamItem>[];
+  String _catId = '';
+  String _query = '';
+  Set<String> _favKeys = <String>{};
+  final TextEditingController _search = TextEditingController();
+  Timer? _debounce;
+
+  @override
+  void initState() {
+    super.initState();
+    _catId = widget.initialCategory;
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
+      final results = await Future.wait<dynamic>([
+        widget.client.categories(widget.type),
+        widget.client.items(widget.type),
+      ]);
+      if (!mounted) return;
+      var cats = results[0] as List<XtreamCategory>;
+      var items = results[1] as List<XtreamItem>;
+      if (widget.kidsOn) {
+        final kidCatIds =
+            cats.where((c) => _isKidsText(c.name)).map((c) => c.id).toSet();
+        cats = cats.where((c) => kidCatIds.contains(c.id)).toList();
+        items = items
+            .where((e) =>
+                kidCatIds.contains(e.categoryId) || _isKidsText(e.name))
+            .toList();
+      }
+      setState(() {
+        _cats = cats;
+        _items = items;
+        _favKeys = favs.map((e) => e.favKey).toSet();
+        _loading = false;
+        if (_catId.isNotEmpty && !cats.any((c) => c.id == _catId)) {
+          _catId = '';
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error =
+            'القائمة ما وصلتش من السيرفر. اتأكد من النت وبيانات الاشتراك وحاول تاني.';
+      });
+    }
+  }
+
+  List<XtreamItem> get _visible {
+    Iterable<XtreamItem> list = _items;
+    if (_catId.isNotEmpty) {
+      list = list.where((e) => e.categoryId == _catId);
+    }
+    final q = _query.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      list = list.where((e) => e.name.toLowerCase().contains(q));
+    }
+    return list.take(600).toList();
+  }
+
+  void _openItem(XtreamItem item) {
+    if (item.type == 'series') {
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => _SeriesDetailPage(
+            client: widget.client, item: item, profile: widget.profile),
+      ));
+    } else if (item.type == 'movie') {
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => _MovieDetailPage(
+            client: widget.client, item: item, profile: widget.profile),
+      ));
+    } else {
+      _playXtream(context, widget.client, item, widget.profile);
+    }
+  }
+
+  Future<void> _showEpg(XtreamItem item) async {
+    final outerContext = context;
+    final epgFuture = widget.client.shortEpg(item.id);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.all(18),
+        child: FutureBuilder<List<EpgEntry>>(
+          future: epgFuture,
+          builder: (context, snap) {
+            if (snap.connectionState != ConnectionState.done) {
+              return const SizedBox(
+                height: 160,
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            final entries = snap.data ?? <EpgEntry>[];
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('📺 ${item.name}',
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.w900)),
+                const SizedBox(height: 10),
+                if (entries.isEmpty)
+                  const Text('السيرفر مش مدي دليل برامج للقناة دي.',
+                      style: TextStyle(color: Colors.white60)),
+                for (final e in entries.take(6)) ...[
+                  Row(
+                    children: [
+                      Text('${_fmtClock(e.start)} - ${_fmtClock(e.end)}',
+                          style: const TextStyle(color: Colors.white54)),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '${e.isNow ? '🔴 دلوقتي: ' : ''}${e.title}',
+                          style: TextStyle(
+                            fontWeight:
+                                e.isNow ? FontWeight.w900 : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (e.isNow)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: LinearProgressIndicator(value: e.progress),
+                    ),
+                  const SizedBox(height: 6),
+                ],
+                const SizedBox(height: 8),
+                FilledButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _playXtream(outerContext, widget.client, item,
+                        widget.profile);
+                  },
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('شغّل القناة'),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _visible;
+    final width = MediaQuery.of(context).size.width;
+    final isLive = widget.type == 'live';
+    final columns =
+        width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3));
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _search,
+                  onChanged: (v) {
+                    _debounce?.cancel();
+                    _debounce = Timer(const Duration(milliseconds: 250),
+                        () {
+                      if (mounted) setState(() => _query = v);
+                    });
+                  },
+                  decoration: InputDecoration(
+                    hintText: 'دوّر في ${widget.title}…',
+                    prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    fillColor: const Color(0xFF16213A),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'تحديث من السيرفر',
+                icon: const Icon(Icons.refresh),
+                onPressed: _loading ? null : _load,
+              ),
+              if (isLive)
+                IconButton(
+                  tooltip: 'دليل البرامج EPG',
+                  icon: const Icon(Icons.calendar_month),
+                  onPressed: visible.isEmpty
+                      ? null
+                      : () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => _EpgPage(
+                                client: widget.client,
+                                channels: visible.take(60).toList(),
+                                profile: widget.profile,
+                              ),
+                            ),
+                          ),
+                ),
+            ],
+          ),
+        ),
+        if (_cats.isNotEmpty)
+          SizedBox(
+            height: 50,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              itemCount: _cats.length + 1,
+              itemBuilder: (context, i) {
+                if (i == 0) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 4, vertical: 8),
+                    child: ChoiceChip(
+                      label: const Text('الكل'),
+                      selected: _catId.isEmpty,
+                      onSelected: (_) => setState(() => _catId = ''),
+                    ),
+                  );
+                }
+                final cat = _cats[i - 1];
+                return Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                  child: ChoiceChip(
+                    label: Text(cat.name),
+                    selected: _catId == cat.id,
+                    onSelected: (_) => setState(() => _catId = cat.id),
+                  ),
+                );
+              },
+            ),
+          ),
+        Expanded(
+          child: _loading
+              ? const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 14),
+                      Text('بيجيب القائمة من اشتراكك…'),
+                    ],
+                  ),
+                )
+              : _error != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_error!,
+                                textAlign: TextAlign.center,
+                                style:
+                                    const TextStyle(color: Colors.white70)),
+                            const SizedBox(height: 14),
+                            FilledButton.icon(
+                              onPressed: _load,
+                              icon: const Icon(Icons.refresh),
+                              label: const Text('حاول تاني'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : visible.isEmpty
+                      ? const Center(
+                          child: Text('مفيش حاجة هنا',
+                              style: TextStyle(color: Colors.white60)),
+                        )
+                      : GridView.builder(
+                          padding: const EdgeInsets.all(14),
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: columns,
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 12,
+                            childAspectRatio: isLive ? 0.92 : 0.62,
+                          ),
+                          itemCount: visible.length,
+                          itemBuilder: (context, i) {
+                            final item = visible[i];
+                            final fav = _favKeys.contains(item.favKey);
+                            return Card(
+                              color: const Color(0xFF16213A),
+                              clipBehavior: Clip.antiAlias,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14)),
+                              child: InkWell(
+                                onTap: () => _openItem(item),
+                                onLongPress:
+                                    isLive ? () => _showEpg(item) : null,
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Expanded(
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          _posterImage(
+                                            item.image,
+                                            isLive
+                                                ? Icons.live_tv
+                                                : Icons.movie,
+                                          ),
+                                          Positioned(
+                                            top: 2,
+                                            left: 2,
+                                            child: IconButton(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              icon: Icon(
+                                                fav
+                                                    ? Icons.star
+                                                    : Icons.star_border,
+                                                color: fav
+                                                    ? const Color(0xFFF59E0B)
+                                                    : Colors.white70,
+                                              ),
+                                              onPressed: () async {
+                                                final nowFav =
+                                                    await _toggleStoredFav(
+                                                        widget.profile, item);
+                                                if (!mounted) return;
+                                                setState(() {
+                                                  if (nowFav) {
+                                                    _favKeys.add(item.favKey);
+                                                  } else {
+                                                    _favKeys
+                                                        .remove(item.favKey);
+                                                  }
+                                                });
+                                              },
+                                            ),
+                                          ),
+                                          if (isLive)
+                                            Positioned(
+                                              bottom: 2,
+                                              left: 2,
+                                              child: IconButton(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                tooltip: 'دليل البرامج',
+                                                icon: const Icon(
+                                                    Icons.info_outline,
+                                                    color: Colors.white70),
+                                                onPressed: () =>
+                                                    _showEpg(item),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    Padding(
+                                      padding: const EdgeInsets.all(8),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            item.name,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w700),
+                                          ),
+                                          if (item.rating.isNotEmpty &&
+                                              item.rating != '0')
+                                            Text('⭐ ${item.rating}',
+                                                style: const TextStyle(
+                                                    fontSize: 11,
+                                                    color: Colors.white54)),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+        ),
+      ],
+    );
+  }
+}
+
+// ---------- دليل البرامج EPG شبكي ----------
+class _EpgPage extends StatefulWidget {
+  final XtreamClient client;
+  final List<XtreamItem> channels;
+  final String profile;
+  const _EpgPage({
+    required this.client,
+    required this.channels,
+    required this.profile,
+  });
+  @override
+  State<_EpgPage> createState() => _EpgPageState();
+}
+
+class _EpgPageState extends State<_EpgPage> {
+  final Map<String, Future<List<EpgEntry>>> _futures =
+      <String, Future<List<EpgEntry>>>{};
+  Future<List<EpgEntry>> _epgFor(XtreamItem ch) =>
+      _futures.putIfAbsent(ch.id, () => widget.client.shortEpg(ch.id));
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('دليل البرامج EPG 🗓️'),
+      ),
+      body: ListView.builder(
+        itemCount: widget.channels.length,
+        itemBuilder: (context, i) {
+          final ch = widget.channels[i];
+          return Card(
+            color: const Color(0xFF16213A),
+            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: ListTile(
+              leading: SizedBox(
+                width: 52,
+                height: 52,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: _posterImage(ch.image, Icons.live_tv),
+                ),
+              ),
+              title: Text(ch.name,
+                  style: const TextStyle(fontWeight: FontWeight.w800)),
+              subtitle: FutureBuilder<List<EpgEntry>>(
+                future: _epgFor(ch),
+                builder: (context, snap) {
+                  if (snap.connectionState != ConnectionState.done) {
+                    return const Text('بيجيب الدليل…',
+                        style: TextStyle(color: Colors.white54));
+                  }
+                  final entries = snap.data ?? <EpgEntry>[];
+                  if (entries.isEmpty) {
+                    return const Text('مفيش دليل للقناة دي',
+                        style: TextStyle(color: Colors.white54));
+                  }
+                  final now = entries.firstWhere((e) => e.isNow,
+                      orElse: () => entries.first);
+                  final idx = entries.indexOf(now);
+                  final next =
+                      idx + 1 < entries.length ? entries[idx + 1] : null;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          '🔴 ${_fmtClock(now.start)} ${now.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                      if (now.isNow)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child:
+                              LinearProgressIndicator(value: now.progress),
+                        ),
+                      if (next != null)
+                        Text('⏭️ ${_fmtClock(next.start)} ${next.title}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white54)),
+                    ],
+                  );
+                },
+              ),
+              trailing: const Icon(Icons.play_circle_fill,
+                  color: Color(0xFF22C55E)),
+              onTap: () => _playXtream(context, widget.client, ch, widget.profile),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+// ---------- تفاصيل فيلم ----------
+class _MovieDetailPage extends StatelessWidget {
+  final XtreamClient client;
+  final XtreamItem item;
+  final String profile;
+  const _MovieDetailPage({
+    required this.client,
+    required this.item,
+    required this.profile,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('فيلم 🎬'),
+      ),
+      body: ListView(
+        children: [
+          SizedBox(
+            height: 340,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _posterImage(item.image, Icons.movie),
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Color(0xFF0B1220)],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(item.name,
+                    style: const TextStyle(
+                        fontSize: 24, fontWeight: FontWeight.w900)),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (item.rating.isNotEmpty && item.rating != '0')
+                      Chip(label: Text('⭐ ${item.rating}')),
+                    if (item.ext.isNotEmpty)
+                      Chip(label: Text(item.ext.toUpperCase())),
+                  ],
+                ),
+                if (item.plot.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  Text(item.plot,
+                      style: const TextStyle(
+                          color: Colors.white70, height: 1.7)),
+                ],
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () =>
+                            _playXtream(context, client, item, profile),
+                        icon: const Icon(Icons.play_arrow),
+                        label: const Text('شغّل الفيلم ▶️'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    IconButton.filledTonal(
+                      tooltip: 'المفضلة',
+                      icon: const Icon(Icons.star_border),
+                      onPressed: () async {
+                        final nowFav =
+                            await _toggleStoredFav(profile, item);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                                content: Text(nowFav
+                                    ? 'اتضاف للمفضلة ⭐'
+                                    : 'اتشال من المفضلة')),
+                          );
+                        }
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'لو وقفت في النص، البرنامج هيكمّل من مكان ما وقفت المرة الجاية.',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- تفاصيل مسلسل وحلقاته ----------
+class _SeriesDetailPage extends StatefulWidget {
+  final XtreamClient client;
+  final XtreamItem item;
+  final String profile;
+  const _SeriesDetailPage({
+    required this.client,
+    required this.item,
+    required this.profile,
+  });
+  @override
+  State<_SeriesDetailPage> createState() => _SeriesDetailPageState();
+}
+
+class _SeriesDetailPageState extends State<_SeriesDetailPage> {
+  bool _loading = true;
+  String? _error;
+  Map<String, List<Map<String, dynamic>>> _seasons =
+      <String, List<Map<String, dynamic>>>{};
+  String _season = '';
+  String _plot = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final info = await widget.client.seriesInfo(widget.item.id);
+      final episodes = info['episodes'];
+      final seasons = <String, List<Map<String, dynamic>>>{};
+      if (episodes is Map) {
+        for (final entry in episodes.entries) {
+          final list = entry.value;
+          if (list is List) {
+            seasons[entry.key.toString()] = list
+                .whereType<Map>()
+                .map((e) => e.cast<String, dynamic>())
+                .toList()
+              ..sort((a, b) => (int.tryParse(
+                          (a['episode_num'] ?? '0').toString()) ??
+                      0)
+                  .compareTo(
+                      int.tryParse((b['episode_num'] ?? '0').toString()) ??
+                          0));
+          }
+        }
+      }
+      final infoMap = info['info'];
+      if (!mounted) return;
+      setState(() {
+        _seasons = seasons;
+        _season = seasons.keys.isEmpty ? '' : seasons.keys.first;
+        _plot = infoMap is Map
+            ? (infoMap['plot'] ?? widget.item.plot).toString()
+            : widget.item.plot;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'حلقات المسلسل ما وصلتش من السيرفر. حاول تاني.';
+      });
+    }
+  }
+
+  void _playEpisode(Map<String, dynamic> ep) {
+    final epId = (ep['id'] ?? '').toString();
+    final ext = (ep['container_extension'] ?? 'mp4').toString();
+    final title = (ep['title'] ?? '').toString().trim();
+    final num = (ep['episode_num'] ?? '').toString();
+    final name =
+        '${widget.item.name} • موسم $_season حلقة $num${title.isEmpty ? '' : ' • $title'}';
+    final item = XtreamItem(
+      id: epId,
+      name: name,
+      image: widget.item.image,
+      type: 'episode',
+      ext: ext,
+      directUrl: widget.client.episodeUrl(epId, ext),
+    );
+    _pushRecent(widget.profile, item);
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          playable: Playable(
+            name: name,
+            url: item.directUrl,
+            subtitle: 'مسلسل 📺',
+            isLive: false,
+            resumeKey: 'xt_episode_$epId',
+            poster: widget.item.image.isEmpty ? null : widget.item.image,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final episodes = _seasons[_season] ?? <Map<String, dynamic>>[];
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('مسلسل 📺'),
+        actions: [
+          IconButton(
+            tooltip: 'المفضلة',
+            icon: const Icon(Icons.star_border),
+            onPressed: () async {
+              final nowFav =
+                  await _toggleStoredFav(widget.profile, widget.item);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                      content: Text(
+                          nowFav ? 'اتضاف للمفضلة ⭐' : 'اتشال من المفضلة')),
+                );
+              }
+            },
+          ),
+        ],
+      ),
+      body: ListView(
+        children: [
+          SizedBox(
+            height: 300,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _posterImage(widget.item.image, Icons.video_library),
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Color(0xFF0B1220)],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(widget.item.name,
+                    style: const TextStyle(
+                        fontSize: 24, fontWeight: FontWeight.w900)),
+                if (widget.item.rating.isNotEmpty &&
+                    widget.item.rating != '0') ...[
+                  const SizedBox(height: 6),
+                  Chip(label: Text('⭐ ${widget.item.rating}')),
+                ],
+                if (_plot.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(_plot,
+                      style: const TextStyle(
+                          color: Colors.white70, height: 1.7)),
+                ],
+              ],
+            ),
+          ),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.all(30),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_error != null)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                children: [
+                  Text(_error!, textAlign: TextAlign.center),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: _load,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('حاول تاني'),
+                  ),
+                ],
+              ),
+            )
+          else if (_seasons.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('السيرفر مش مدي حلقات للمسلسل ده.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white60)),
+            )
+          else ...[
+            SizedBox(
+              height: 50,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                children: [
+                  for (final s in _seasons.keys)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 4, vertical: 8),
+                      child: ChoiceChip(
+                        label: Text('موسم $s'),
+                        selected: _season == s,
+                        onSelected: (_) => setState(() => _season = s),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            for (final ep in episodes)
+              ListTile(
+                leading: const Icon(Icons.play_circle_fill,
+                    color: Color(0xFF22C55E), size: 34),
+                title: Text(
+                  'حلقة ${ep['episode_num'] ?? ''}'
+                  '${(ep['title'] ?? '').toString().trim().isEmpty ? '' : ' • ${ep['title']}'}',
+                ),
+                subtitle: Text(
+                  ((ep['info'] is Map)
+                          ? ((ep['info'] as Map)['duration'] ?? '')
+                              .toString()
+                          : '')
+                      .toString(),
+                  style: const TextStyle(color: Colors.white54),
+                ),
+                onTap: () => _playEpisode(ep),
+              ),
+            const SizedBox(height: 20),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- قسم الميديا: ملفات الجهاز والروابط المباشرة ----------
+class _MediaSection extends StatefulWidget {
+  const _MediaSection();
+  @override
+  State<_MediaSection> createState() => _MediaSectionState();
+}
+
+class _MediaSectionState extends State<_MediaSection> {
+  final TextEditingController _linkCtl = TextEditingController();
+  List<String> _recent = <String>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRecent();
+  }
+
+  @override
+  void dispose() {
+    _linkCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadRecent() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(
+        () => _recent = prefs.getStringList(_kMediaRecentKey) ?? <String>[]);
+  }
+
+  Future<void> _remember(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = <String>[value, ..._recent.where((e) => e != value)]
+        .take(20)
+        .toList();
+    await prefs.setStringList(_kMediaRecentKey, list);
+    if (mounted) setState(() => _recent = list);
+  }
+
+  void _play(String url, String name) {
+    _remember(url);
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          playable: Playable(
+            name: name,
+            url: url,
+            subtitle: 'ميديا 🎞️',
+            isLive: url.contains('.m3u8'),
+            resumeKey: url.contains('.m3u8')
+                ? null
+                : 'media_${url.hashCode}',
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickFile() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const [
+          'mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'm3u8',
+          'mp3', 'aac', 'm4a', 'wav', 'ogg', 'flac',
+        ],
+      );
+      final path = result?.files.single.path;
+      if (path == null || path.isEmpty) return;
+      final name = path.split('/').last;
+      _play(path, name);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('ما قدرناش نفتح اختيار الملفات على الجهاز ده')),
+      );
+    }
+  }
+
+  void _playLink() {
+    final url = _linkCtl.text.trim();
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('حط رابط ميديا مباشر صح')),
+      );
+      return;
+    }
+    _play(url, uri.pathSegments.isEmpty ? 'رابط ميديا' : uri.pathSegments.last);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        const Text('مركز الميديا 🎞️',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 6),
+        const Text(
+          'شغّل فيديو أو صوت من جهازك أو من رابط مباشر: MP4 / MKV / AVI / MOV / TS / MP3 / AAC وغيرها قدر ما جهازك يدعم.',
+          style: TextStyle(color: Colors.white60, height: 1.6),
+        ),
+        const SizedBox(height: 18),
+        FilledButton.icon(
+          onPressed: _pickFile,
+          icon: const Icon(Icons.folder_open),
+          label: const Text('اختار ملف من الجهاز 📂'),
+        ),
+        const SizedBox(height: 22),
+        const Text('أو رابط ميديا مباشر',
+            style: TextStyle(fontWeight: FontWeight.w900)),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _linkCtl,
+          keyboardType: TextInputType.url,
+          textDirection: TextDirection.ltr,
+          decoration: InputDecoration(
+            hintText: 'https://…/video.mp4',
+            filled: true,
+            fillColor: const Color(0xFF16213A),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(16),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        FilledButton.tonalIcon(
+          onPressed: _playLink,
+          icon: const Icon(Icons.play_arrow),
+          label: const Text('شغّل الرابط ▶️'),
+        ),
+        if (_recent.isNotEmpty) ...[
+          const SizedBox(height: 24),
+          const Text('آخر ميديا اتشغلت',
+              style: TextStyle(fontWeight: FontWeight.w900)),
+          const SizedBox(height: 8),
+          for (final r in _recent)
+            Card(
+              color: const Color(0xFF16213A),
+              child: ListTile(
+                leading: const Icon(Icons.play_circle_fill,
+                    color: Color(0xFF22C55E)),
+                title: Text(r.split('/').last,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(r,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white54)),
+                onTap: () => _play(r, r.split('/').last),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
+// ---------- المفضلة ----------
+class _FavoritesSection extends StatefulWidget {
+  final XtreamClient client;
+  final String profile;
+  const _FavoritesSection({required this.client, required this.profile});
+  @override
+  State<_FavoritesSection> createState() => _FavoritesSectionState();
+}
+
+class _FavoritesSectionState extends State<_FavoritesSection> {
+  List<XtreamItem> _favs = <XtreamItem>[];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(_FavoritesSection old) {
+    super.didUpdateWidget(old);
+    if (old.profile != widget.profile) _load();
+  }
+
+  Future<void> _load() async {
+    final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
+    if (!mounted) return;
+    setState(() {
+      _favs = favs;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_favs.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'لسه مفيش مفضلة ⭐\nدوس النجمة على أي قناة أو فيلم أو مسلسل وهيظهر هنا.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white60, height: 1.6),
+          ),
+        ),
+      );
+    }
+    final width = MediaQuery.of(context).size.width;
+    final columns =
+        width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3));
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: GridView.builder(
+        padding: const EdgeInsets.all(14),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: 0.68,
+        ),
+        itemCount: _favs.length,
+        itemBuilder: (context, i) {
+          final item = _favs[i];
+          return Card(
+            color: const Color(0xFF16213A),
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14)),
+            child: InkWell(
+              onTap: () {
+                if (item.type == 'series') {
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => _SeriesDetailPage(
+                        client: widget.client,
+                        item: item,
+                        profile: widget.profile),
+                  ));
+                } else if (item.type == 'movie') {
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => _MovieDetailPage(
+                        client: widget.client,
+                        item: item,
+                        profile: widget.profile),
+                  ));
+                } else {
+                  _playXtream(context, widget.client, item, widget.profile);
+                }
+              },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _posterImage(item.image, Icons.star),
+                        Positioned(
+                          top: 2,
+                          left: 2,
+                          child: IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.star,
+                                color: Color(0xFFF59E0B)),
+                            onPressed: () async {
+                              await _toggleStoredFav(widget.profile, item);
+                              await _load();
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(item.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w700)),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
