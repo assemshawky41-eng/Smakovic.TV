@@ -61,6 +61,8 @@ jobs:
                   s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
               if 'android.software.leanback' not in s:
                   s = s.replace('<application', '<uses-feature android:name="android.software.leanback" android:required="false"/>\n    <application', 1)
+              if 'usesCleartextTraffic' not in s:
+                  s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
               m.write_text(s)
           print("Patched OK")
           PYEOF
