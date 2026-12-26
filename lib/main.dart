@@ -28,6 +28,56 @@ const Map<String, String> _kStreamHeaders = <String, String>{
   'Connection': 'keep-alive',
 };
 
+/// علامة مائية خفيفة بلوجو Smakovic TV: فوق البث في ركن المشغل
+/// وفي خلفية الشاشات الرئيسية، من غير ما تغطي أزرار أو تستقبل لمس.
+class _LogoWatermark extends StatelessWidget {
+  final double size;
+  final double opacity;
+  const _LogoWatermark({required this.size, required this.opacity});
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: Opacity(
+        opacity: opacity,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(size * 0.22),
+          child: Image.asset(
+            'assets/logo.png',
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => SizedBox(width: size, height: size),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// خلفية الشاشات الرئيسية: اللوجو كبير وشفاف جدًا ورا المحتوى.
+class _WatermarkBackground extends StatelessWidget {
+  final Widget child;
+  const _WatermarkBackground({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final shortest = MediaQuery.of(context).size.shortestSide;
+    final size = (shortest * 0.72).clamp(220.0, 520.0);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned.fill(
+          child: Center(
+            child: _LogoWatermark(size: size, opacity: 0.055),
+          ),
+        ),
+        child,
+      ],
+    );
+  }
+}
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   // ويندوز: video_player الرسمي مالوش تنفيذ ويندوز، فبنفعّل محرك fvp
@@ -158,7 +208,7 @@ class M3uParsed {
 /// روابط بهيدرز بعد علامة |، روابط من غير اسم (الاسم من الرابط)،
 /// ورابط دليل البرامج x-tvg-url من سطر #EXTM3U. الترتيب الأصلي
 /// بيتحفظ زي ما هو في الملف، والأقسام من group-title/#EXTGRP.
-M3uParsed parseM3uFull(String text) {
+M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
   final out = <Channel>[];
   final seen = <String>{};
   var epgUrl = '';
@@ -278,6 +328,17 @@ M3uParsed parseM3uFull(String text) {
         }
       }
     }
+    // روابط نسبية أو //host/path بتتحل على رابط القائمة نفسه.
+    var resolved = url.replaceAll(' ', '%20');
+    if (resolved.startsWith('//')) {
+      final baseScheme = Uri.tryParse(baseUrl)?.scheme ?? 'http';
+      resolved = '$baseScheme:$resolved';
+    } else if (!resolved.contains('://') && baseUrl.isNotEmpty) {
+      try {
+        resolved = Uri.parse(baseUrl).resolve(resolved).toString();
+      } catch (_) {}
+    }
+    url = resolved;
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !(uri.scheme == 'http' ||
@@ -296,7 +357,7 @@ M3uParsed parseM3uFull(String text) {
             ? 'قائمتي'
             : currentGroup!)
         : pendingGroup!;
-    if (seen.add(url)) {
+    if (seen.add('$url|$pendingName')) {
       out.add(Channel(name, group, 'من قائمتك', url, pendingLogo, true,
           m3uKind(group, name, url), pendingTvgId, headers));
     }
@@ -307,6 +368,279 @@ M3uParsed parseM3uFull(String text) {
 }
 
 List<Channel> parseM3u(String text) => parseM3uFull(text).channels;
+
+/// هل المحتوى ده بث HLS مباشر (.m3u8 قناة واحدة) ولا قائمة M3U؟
+/// البث المباشر فيه #EXT-X-STREAM-INF/#EXT-X-TARGETDURATION ومفيهوش
+/// #EXTINF، والقائمة العكس. التمييز بالمحتوى مش بالامتداد، لأن
+/// رابط .m3u8 ممكن يرجّع قائمة قنوات كاملة والعكس.
+bool isHlsStreamText(String text) {
+  final t = text.toUpperCase();
+  if (t.contains('#EXTINF')) return false;
+  return t.contains('#EXT-X-STREAM-INF') ||
+      t.contains('#EXT-X-TARGETDURATION') ||
+      t.contains('#EXT-X-MEDIA-SEQUENCE') ||
+      t.contains('#EXT-X-VERSION');
+}
+
+/// تحويل رابط بث M3U8 مباشر لقائمة من قناة واحدة، عشان يتحفظ باسم
+/// ضمن القوائم المتعددة ويشتغل في المشغل واللوحة والمفضلة زي M3U.
+String singleM3u8AsM3u(String url, String name) {
+  final cleanName = name.trim().isEmpty ? _nameFromUrl(url) : name.trim();
+  final safeName = cleanName.replaceAll(RegExp(r'[\r\n,"]'), ' ').trim();
+  return '#EXTM3U\n'
+      '#EXTINF:-1 group-title="M3U8 📡",$safeName\n'
+      '$url\n';
+}
+
+/// إعادة كتابة القنوات كقائمة M3U نظيفة بروابط مطلقة (لما القائمة
+/// الأصلية فيها روابط نسبية، عشان تفضل شغالة بعد الحفظ).
+String channelsToM3u(List<Channel> channels, String epgUrl) {
+  final b = StringBuffer('#EXTM3U');
+  if (epgUrl.isNotEmpty) b.write(' x-tvg-url="$epgUrl"');
+  b.writeln();
+  String esc(String v) => v.replaceAll('"', "'");
+  for (final c in channels) {
+    b.write('#EXTINF:-1');
+    if (c.tvgId.isNotEmpty) b.write(' tvg-id="${esc(c.tvgId)}"');
+    if (c.logo != null && c.logo!.isNotEmpty) {
+      b.write(' tvg-logo="${esc(c.logo!)}"');
+    }
+    b.write(' group-title="${esc(c.category)}"');
+    b.writeln(',${c.name.replaceAll(RegExp(r'[\r\n]'), ' ')}');
+    c.headers.forEach((k, v) {
+      if (k.toLowerCase() == 'user-agent') {
+        b.writeln('#EXTVLCOPT:http-user-agent=$v');
+      } else if (k.toLowerCase() == 'referer' ||
+          k.toLowerCase() == 'referrer') {
+        b.writeln('#EXTVLCOPT:http-referrer=$v');
+      }
+    });
+    b.writeln(c.stream ?? '');
+  }
+  return b.toString();
+}
+
+/// تنظيف رابط القائمة اللي المستخدم لصقه: مسافات، علامات تنصيص،
+/// &amp; من النسخ من صفحات، ولو مفيش scheme بنضيف http://.
+String normalizePlaylistUrl(String raw) {
+  var t = raw.trim().split(RegExp(r'\s+')).first.trim();
+  t = t.replaceAll('&amp;', '&').replaceAll('&#38;', '&');
+  while (t.length >= 2 &&
+      ((t.startsWith('"') && t.endsWith('"')) ||
+          (t.startsWith("'") && t.endsWith("'")))) {
+    t = t.substring(1, t.length - 1).trim();
+  }
+  if (t.isNotEmpty && !t.contains('://')) t = 'http://$t';
+  return t.replaceAll(' ', '%20');
+}
+
+/// روابط المحاولة: الرابط زي ما هو الأول، ولو get.php ناقص
+/// type/output بنجرّب type=m3u_plus&output=ts (الصيغة اللي
+/// سيرفرات Xtream بتطلّع بيها قائمة M3U كاملة).
+List<Uri> playlistUrlCandidates(Uri uri) {
+  final out = <Uri>[uri];
+  final isGetPhp = uri.path.toLowerCase().endsWith('get.php');
+  if (isGetPhp) {
+    final q = Map<String, String>.from(uri.queryParameters);
+    var changed = false;
+    if ((q['type'] ?? '').isEmpty) {
+      q['type'] = 'm3u_plus';
+      changed = true;
+    }
+    if ((q['output'] ?? '').isEmpty) {
+      q['output'] = 'ts';
+      changed = true;
+    }
+    if (changed) out.add(uri.replace(queryParameters: q));
+  }
+  return out;
+}
+
+class PlaylistFetchException implements Exception {
+  final String message;
+  const PlaylistFetchException(this.message);
+  @override
+  String toString() => message;
+}
+
+String _httpStatusArabic(int code) {
+  if (code == 401 || code == 403) {
+    return 'السيرفر رفض الرابط (HTTP $code). غالبًا اسم المستخدم أو كلمة السر غلط أو الاشتراك خلص. راجع بيانات اشتراكك في الرابط.';
+  }
+  if (code == 404) {
+    return 'الرابط مش موجود على السيرفر (HTTP 404). اتأكد إنك ناسخ رابط القائمة كامل وصح.';
+  }
+  if (code >= 500) {
+    return 'السيرفر نفسه فيه مشكلة دلوقتي (HTTP $code). جرّب تاني بعد شوية.';
+  }
+  return 'السيرفر رد بـ HTTP $code بدل القائمة. اتأكد إن الرابط رابط قائمة M3U/M3U8 صح.';
+}
+
+/// جلب نص من رابط واحد مع متابعة إعادة التوجيه يدويًا وفك gzip
+/// حتى لو السيرفر بعته من غير ما يقول، ومهلة طويلة للقوائم الكبيرة.
+Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
+    {bool acceptBadCert = false}) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..autoUncompress = true;
+  if (acceptBadCert) {
+    // سيرفرات IPTV كتير شهادتها منتهية/غير صالحة وبرامج التشغيل
+    // التانية بتعديها. بنقبلها بس للسيرفر اللي المستخدم دخّله بنفسه
+    // وبعد ما المحاولة العادية فشلت بسبب الشهادة.
+    client.badCertificateCallback =
+        (cert, host, port) => host == uri.host;
+  }
+  try {
+    var current = uri;
+    for (var hop = 0; hop <= 6; hop++) {
+      final request =
+          await client.getUrl(current).timeout(const Duration(seconds: 30));
+      request.followRedirects = false;
+      request.headers.set(
+          HttpHeaders.userAgentHeader, _kStreamHeaders['User-Agent']!);
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
+      request.headers
+          .set(HttpHeaders.acceptEncodingHeader, 'gzip, deflate');
+      request.headers.set(HttpHeaders.acceptLanguageHeader, 'ar,en;q=0.8');
+      request.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+      final response =
+          await request.close().timeout(const Duration(seconds: 60));
+      final code = response.statusCode;
+      if (code == 301 || code == 302 || code == 303 || code == 307 ||
+          code == 308) {
+        final loc = response.headers.value(HttpHeaders.locationHeader);
+        await response.drain<void>().catchError((_) {});
+        if (loc == null || loc.isEmpty || hop == 6) {
+          throw const PlaylistFetchException(
+              'السيرفر بيحوّل الرابط كذا مرة ومش بيوصل للقائمة. اتأكد من الرابط.');
+        }
+        current = current.resolve(loc);
+        continue;
+      }
+      if (code != 200) {
+        await response.drain<void>().catchError((_) {});
+        throw PlaylistFetchException(_httpStatusArabic(code));
+      }
+      final bytes = <int>[];
+      await for (final chunk
+          in response.timeout(const Duration(seconds: 180))) {
+        bytes.addAll(chunk);
+        if (bytes.length > 64 * 1024 * 1024) {
+          throw const PlaylistFetchException(
+              'القائمة كبيرة أوي (أكتر من 64 ميجا) ومش هنقدر نحفظها على الجهاز.');
+        }
+      }
+      var data = bytes;
+      // gzip من غير هيدر: بنتعرف عليه من أول بايتين ونفكه بنفسنا.
+      if (data.length > 2 && data[0] == 0x1f && data[1] == 0x8b) {
+        try {
+          data = gzip.decode(data);
+        } catch (_) {}
+      }
+      var text = utf8.decode(data, allowMalformed: true);
+      // ترميز قديم (latin1) بيطلع علامات استبدال كتير في utf8.
+      if ('\uFFFD'.allMatches(text).length > 20) {
+        try {
+          text = latin1.decode(data);
+        } catch (_) {}
+      }
+      return (text, current);
+    }
+    throw const PlaylistFetchException('ما وصلناش للقائمة من الرابط ده.');
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// جلب قائمة M3U أو بث M3U8 من رابط المستخدم. بترجع نص M3U جاهز
+/// للحفظ ووصف المصدر، أو ترمي PlaylistFetchException برسالة عربية
+/// واضحة بسبب الفشل.
+Future<(String, String)> fetchM3uFromUrl(String rawUrl,
+    {String preferredName = ''}) async {
+  final urlText = normalizePlaylistUrl(rawUrl);
+  final uri = Uri.tryParse(urlText);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    throw const PlaylistFetchException(
+        'حط رابط صح بيبدأ بـ http أو https، زي رابط get.php بتاع اشتراكك أو رابط .m3u8.');
+  }
+  PlaylistFetchException? lastError;
+  for (final candidate in playlistUrlCandidates(uri)) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final (text, finalUri) = await _fetchPlaylistTextOnce(candidate,
+            acceptBadCert: attempt == 1);
+        final trimmed = text.trim();
+        if (trimmed.isEmpty) {
+          lastError = const PlaylistFetchException(
+              'السيرفر رد بقائمة فاضية. اتأكد إن الاشتراك شغال وإن الرابط فيه بياناتك صح.');
+          break;
+        }
+        final lower = trimmed.toLowerCase();
+        if (lower.startsWith('<!doctype html') ||
+            lower.startsWith('<html')) {
+          lastError = const PlaylistFetchException(
+              'الرابط ده بيفتح صفحة ويب مش قائمة قنوات. حط رابط القائمة نفسه (get.php أو .m3u أو .m3u8) مش رابط موقع.');
+          break;
+        }
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          lastError = const PlaylistFetchException(
+              'السيرفر رد برسالة بدل القائمة، غالبًا بيانات الاشتراك غلط أو خلص. راجع اسم المستخدم وكلمة السر في الرابط.');
+          break;
+        }
+        if (isHlsStreamText(trimmed)) {
+          // بث M3U8 مباشر: قناة واحدة بنفس مميزات M3U.
+          return (
+            singleM3u8AsM3u(candidate.toString(), preferredName),
+            'رابط M3U8 📡'
+          );
+        }
+        final parsed =
+            parseM3uFull(trimmed, baseUrl: finalUri.toString());
+        if (parsed.channels.isEmpty) {
+          lastError = const PlaylistFetchException(
+              'وصلنا للسيرفر بس الرد مفيهوش قنوات. اتأكد إن الرابط رابط قائمة M3U كاملة مش رابط قناة واحدة بصيغة تانية.');
+          break;
+        }
+        final hasRelative = trimmed.split(RegExp(r'\r?\n')).any((l) {
+          final t = l.trim();
+          return t.isNotEmpty && !t.startsWith('#') && !t.contains('://');
+        });
+        final stored = hasRelative
+            ? channelsToM3u(parsed.channels, parsed.epgUrl)
+            : trimmed;
+        final isM3u8 = candidate.path.toLowerCase().endsWith('.m3u8');
+        return (stored, isM3u8 ? 'رابط M3U8 📂' : 'رابط M3U 📂');
+      } on HandshakeException {
+        if (attempt == 0) continue; // محاولة تانية بقبول شهادة السيرفر
+        lastError = const PlaylistFetchException(
+            'مشكلة في شهادة أمان السيرفر (HTTPS). جرّب نفس الرابط بـ http بدل https لو اشتراكك بيدعمه.');
+      } on TlsException {
+        if (attempt == 0) continue;
+        lastError = const PlaylistFetchException(
+            'مشكلة في اتصال الأمان بالسيرفر (HTTPS). جرّب نفس الرابط بـ http بدل https لو اشتراكك بيدعمه.');
+      } on PlaylistFetchException catch (e) {
+        lastError = e;
+        break; // جرّب الرابط البديل (get.php المعدّل) لو موجود
+      } on SocketException {
+        throw const PlaylistFetchException(
+            'مش عارفين نوصل للسيرفر. اتأكد إن النت واصل وإن عنوان السيرفر في الرابط صح.');
+      } on TimeoutException {
+        throw const PlaylistFetchException(
+            'السيرفر اتأخر أوي في الرد. اتأكد من النت وجرّب تاني، القوائم الكبيرة بتاخد وقت.');
+      } on HttpException {
+        lastError = const PlaylistFetchException(
+            'الاتصال بالسيرفر اتقطع قبل ما القائمة توصل. جرّب تاني.');
+        break;
+      }
+    }
+  }
+  throw lastError ??
+      const PlaylistFetchException(
+          'ما قدرناش نجيب القائمة من الرابط ده. اتأكد إن الرابط شغال.');
+}
+
 
 // قائمة القنوات بتتحدث من ملف channels.json في ريبو البرنامج على GitHub
 // (مجاني). لو الملف مش متاح لأي سبب، البرنامج بيشتغل بآخر نسخة محفوظة
@@ -843,7 +1177,7 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.satellite_alt),
           ),
           IconButton(
-            tooltip: 'قوائم M3U بتاعتي',
+            tooltip: 'قوائم M3U / M3U8 بتاعتي',
             onPressed: _openMyList,
             icon: const Icon(Icons.folder_open),
           ),
@@ -861,7 +1195,7 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
-      body: Column(
+      body: _WatermarkBackground(child: Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
@@ -964,7 +1298,7 @@ class _HomePageState extends State<HomePage> {
                     onPressed: _openMyList,
                     icon: const Icon(Icons.folder_open),
                     label: Text(_userChannels.isEmpty
-                        ? 'قوائم M3U 📂 ضيف قائمتك'
+                        ? 'قوائم M3U/M3U8 📂 ضيف قائمتك'
                         : '📂 ${_userM3uName ?? 'قائمتي'} • ${_userChannels.length}'
                             '${_m3uListsCount > 1 ? ' • $_m3uListsCount قوائم' : ''}'),
                   ),
@@ -1116,7 +1450,7 @@ class _HomePageState extends State<HomePage> {
                   ),
           ),
         ],
-      ),
+      )),
     );
   }
 }
@@ -1936,6 +2270,12 @@ class _PlayerPageState extends State<PlayerPage>
                   child: VideoPlayer(controller),
                 ),
               ),
+            Positioned(
+              top: mq.viewPadding.top + 86,
+              right: 14,
+              child: _LogoWatermark(
+                  size: compactControls ? 44 : 58, opacity: 0.38),
+            ),
             if ((_loading || _buffering) && _error == null)
               Center(
                 child: Container(
@@ -2560,21 +2900,42 @@ class _M3uImportPageState extends State<M3uImportPage> {
     super.dispose();
   }
 
-  void _finish(String text, String source, {String sourceUrl = ''}) {
-    final parsed = parseM3uFull(text);
+  void _finish(String text, String source,
+      {String sourceUrl = '', String baseUrl = ''}) {
+    if (isHlsStreamText(text)) {
+      // محتوى بث M3U8 ملصوق/من ملف: من غير الرابط الأصلي مش هيشتغل،
+      // لأن روابط الجودات جواه نسبية. لو معانا الرابط بنحفظه كقناة.
+      if (sourceUrl.isEmpty) {
+        setState(() {
+          _loading = false;
+          _error =
+              'ده محتوى بث M3U8 لقناة واحدة، مش قائمة. حط رابط الـ .m3u8 نفسه في خانة الرابط فوق وهيتحفظ كقناة باسمها.';
+        });
+        return;
+      }
+      text = singleM3u8AsM3u(sourceUrl, _name.text.trim());
+      source = 'رابط M3U8 📡';
+    }
+    final parsed = parseM3uFull(text, baseUrl: baseUrl);
     final channels = parsed.channels;
     if (channels.isEmpty) {
       setState(() {
         _loading = false;
         _error =
-            'ما لقيناش قنوات في الملف ده. اتأكد إنه ملف M3U وفيه سطر #EXTINF وبعده رابط القناة.';
+            'ما لقيناش قنوات في المحتوى ده. اتأكد إنه ملف M3U فيه سطر #EXTINF وبعده رابط القناة، أو حط رابط .m3u8 في خانة الرابط.';
       });
       return;
     }
+    final hasRelative = text.split(RegExp(r'\r?\n')).any((l) {
+      final t = l.trim();
+      return t.isNotEmpty && !t.startsWith('#') && !t.contains('://');
+    });
     Navigator.of(context).pop(
       M3uImportResult(
         channels: channels,
-        rawText: text,
+        rawText: hasRelative && baseUrl.isNotEmpty
+            ? channelsToM3u(channels, parsed.epgUrl)
+            : text,
         source: source,
         epgUrl: parsed.epgUrl,
         sourceUrl: sourceUrl,
@@ -2584,53 +2945,48 @@ class _M3uImportPageState extends State<M3uImportPage> {
   }
 
   Future<void> _importFromUrl([String? given]) async {
-    final urlText = (given ?? _url.text).trim();
+    final urlText = normalizePlaylistUrl(given ?? _url.text);
     final uri = Uri.tryParse(urlText);
     if (uri == null ||
         (uri.scheme != 'http' && uri.scheme != 'https') ||
         uri.host.isEmpty) {
-      setState(() => _error = 'حط رابط ملف M3U صح بيبدأ بـ http أو https');
+      setState(() => _error =
+          'حط رابط صح بيبدأ بـ http أو https، زي رابط get.php بتاع اشتراكك أو رابط .m3u8');
       return;
     }
     setState(() {
       _loading = true;
       _error = null;
     });
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15);
     try {
-      final request = await client.getUrl(uri);
-      request.headers.set(HttpHeaders.userAgentHeader,
-          _kStreamHeaders['User-Agent']!);
-      request.headers.set(HttpHeaders.acceptHeader, '*/*');
-      final response =
-          await request.close().timeout(const Duration(seconds: 30));
-      if (response.statusCode != 200) {
-        throw HttpException('HTTP ${response.statusCode}');
-      }
-      final bytes = await response
-          .fold<List<int>>(<int>[], (a, b) => a..addAll(b))
-          .timeout(const Duration(seconds: 60));
-      if (bytes.length > 32 * 1024 * 1024) {
-        throw const FormatException('file too large');
-      }
+      final (text, source) = await fetchM3uFromUrl(urlText,
+          preferredName: _name.text.trim());
       if (!mounted) return;
-      _finish(utf8.decode(bytes, allowMalformed: true), 'رابط M3U',
-          sourceUrl: urlText);
+      _finish(text, source, sourceUrl: urlText, baseUrl: urlText);
+    } on PlaylistFetchException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.message;
+      });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error =
-            'ما قدرناش نجيب الملف من الرابط ده. اتأكد إن الرابط شغال وإن النت واصل، أو الصق محتوى الملف تحت.';
+            'ما قدرناش نجيب القائمة من الرابط ده. اتأكد إن الرابط شغال وإن النت واصل، أو الصق محتوى الملف تحت.';
       });
-    } finally {
-      client.close(force: true);
     }
   }
 
   void _importFromPaste() {
     final text = _paste.text.trim();
+    // لو اللي اتلصق رابط واحد (M3U أو M3U8) بنجيبه زي خانة الرابط.
+    if (!text.contains('\n') &&
+        (text.contains('://') || text.toLowerCase().contains('get.php'))) {
+      _importFromUrl(text);
+      return;
+    }
     if (text.isEmpty) {
       setState(() => _error = 'الصق محتوى ملف M3U الأول');
       return;
@@ -2710,14 +3066,14 @@ class _M3uImportPageState extends State<M3uImportPage> {
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1220),
         title: Text(widget.initialName.isEmpty
-            ? 'قائمة M3U جديدة 📂'
+            ? 'قائمة M3U / M3U8 جديدة 📂'
             : 'تعديل ${widget.initialName} 📂'),
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           const Text(
-            'ضيف قائمة القنوات بتاعتك انت (اشتراكك الشخصي) واشتغل بيها جوه البرنامج. القائمة بتتحفظ على جهازك بس.',
+            'ضيف قائمة القنوات بتاعتك انت (اشتراكك الشخصي) M3U أو رابط بث M3U8، واشتغل بيها جوه البرنامج بنفس المميزات. بتتحفظ على جهازك بس، وتقدر تضيف كذا واحدة بأسماء مختلفة.',
             style: TextStyle(color: Colors.white70, height: 1.5),
           ),
           if (widget.currentCount > 0) ...[
@@ -2781,7 +3137,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
             ),
           ),
           const SizedBox(height: 20),
-          const Text('١) رابط ملف M3U بتاع اشتراكك',
+          const Text('١) رابط M3U أو M3U8 بتاع اشتراكك',
               style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
           const SizedBox(height: 8),
           TextField(
@@ -2789,7 +3145,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
             keyboardType: TextInputType.url,
             textDirection: TextDirection.ltr,
             decoration: InputDecoration(
-              hintText: 'https://…/playlist.m3u',
+              hintText: 'http://…/get.php?username=… أو https://…/channel.m3u8',
               filled: true,
               fillColor: const Color(0xFF16213A),
               border: OutlineInputBorder(
@@ -2808,10 +3164,10 @@ class _M3uImportPageState extends State<M3uImportPage> {
                     child: CircularProgressIndicator(strokeWidth: 2.4),
                   )
                 : const Icon(Icons.cloud_download),
-            label: const Text('هات القائمة من الرابط'),
+            label: const Text('هات القائمة / القناة من الرابط'),
           ),
           const SizedBox(height: 24),
-          const Text('٢) أو الصق محتوى ملف M3U كله هنا',
+          const Text('٢) أو الصق محتوى ملف M3U كله هنا (أو رابط واحد)',
               style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
           const SizedBox(height: 8),
           TextField(
@@ -2836,13 +3192,13 @@ class _M3uImportPageState extends State<M3uImportPage> {
             label: const Text('استيراد القائمة الملصوقة ✅'),
           ),
           const SizedBox(height: 24),
-          const Text('٣) أو اختار ملف M3U من جهازك',
+          const Text('٣) أو اختار ملف M3U/M3U8 من جهازك',
               style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
           const SizedBox(height: 8),
           FilledButton.tonalIcon(
             onPressed: _loading ? null : _importFromFile,
             icon: const Icon(Icons.folder_open),
-            label: const Text('اختار ملف M3U 📂'),
+            label: const Text('اختار ملف M3U/M3U8 📂'),
           ),
           const SizedBox(height: 16),
           const Text(
@@ -3039,7 +3395,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
       child: Scaffold(
         appBar: AppBar(
           backgroundColor: const Color(0xFF0B1220),
-          title: const Text('قوائم M3U بتاعتي 📂'),
+          title: const Text('قوائم M3U / M3U8 بتاعتي 📂'),
           leading: IconButton(
             icon: const Icon(Icons.arrow_back),
             onPressed: () => Navigator.of(context).pop(_changed),
@@ -3057,7 +3413,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
                     child: Padding(
                       padding: EdgeInsets.all(24),
                       child: Text(
-                        'لسه مفيش قوائم M3U 📂\nدوس «قائمة جديدة» وضيف قائمة اشتراكك، وتقدر تضيف كذا قائمة بأسماء مختلفة وتبدّل بينهم.',
+                        'لسه مفيش قوائم M3U/M3U8 📂\nدوس «قائمة جديدة» وضيف قائمة اشتراكك أو رابط M3U8، وتقدر تضيف كذا واحدة بأسماء مختلفة وتبدّل بينهم.',
                         textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white70, height: 1.6),
                       ),
@@ -4461,7 +4817,7 @@ class _IptvPageState extends State<IptvPage> {
             onPressed: _toggleKids,
           ),
           IconButton(
-            tooltip: 'قوائم M3U بتاعتي',
+            tooltip: 'قوائم M3U / M3U8 بتاعتي',
             icon: const Icon(Icons.folder_open),
             onPressed: _openM3uLists,
           ),
@@ -4472,7 +4828,7 @@ class _IptvPageState extends State<IptvPage> {
           ),
         ],
       ),
-      body: LayoutBuilder(
+      body: _WatermarkBackground(child: LayoutBuilder(
         builder: (context, constraints) {
           final wide = constraints.maxWidth >= 840;
           final content = Center(
@@ -4513,7 +4869,7 @@ class _IptvPageState extends State<IptvPage> {
             ],
           );
         },
-      ),
+      )),
       bottomNavigationBar: MediaQuery.of(context).size.width >= 840
           ? null
           : NavigationBar(
@@ -4641,7 +4997,7 @@ class _IptvPageState extends State<IptvPage> {
           FilledButton.tonalIcon(
             onPressed: _openM3uLists,
             icon: const Icon(Icons.folder_open),
-            label: const Text('قوائم M3U بتاعتي 📂'),
+            label: const Text('قوائم M3U / M3U8 بتاعتي 📂'),
           ),
           if (_accounts.isNotEmpty) ...[
             const SizedBox(height: 8),
