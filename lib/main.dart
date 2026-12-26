@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 // Smakovic TV — قنوات مجانية قانونية فقط.
 // القنوات الشغالة داخل التطبيق هي فقط اللي ليها بث رسمي مجاني مباشر (HLS)
@@ -16,6 +17,15 @@ import 'package:video_player/video_player.dart';
 // بتاعته هو (اشتراكه الشخصي) من «قائمتي M3U»، أو يدخل بيانات اشتراكه
 // Xtream Codes بنفسه من «IPTV اشتراكي» (قنوات/أفلام/مسلسلات/EPG)،
 // وكل ده بيتحفظ على جهازه بس. مفيش أي سيرفر أو حساب جاهز في الكود.
+
+/// هيدرز طلبات البث: سيرفرات IPTV كتير بترفض User-Agent الافتراضي
+/// بتاع المشغل وبتقبل بتاع VLC، فبنستخدمه عشان القناة تشتغل زي
+/// ما بتشتغل في برامج M3U التانية. إعادة التوجيه بيتبعها المشغل نفسه.
+const Map<String, String> _kStreamHeaders = <String, String>{
+  'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
+  'Accept': '*/*',
+  'Connection': 'keep-alive',
+};
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -621,8 +631,24 @@ class _HomePageState extends State<HomePage> {
 
   void _open(Channel ch) {
     if (ch.playable) {
+      // قائمة التنقل جوه المشغل: القنوات الشغالة الظاهرة دلوقتي بنفس ترتيبها،
+      // عشان يقدر ينقل للقناة اللي قبلها/بعدها من غير ما يخرج للقائمة.
+      var queue = _visible.where((c) => c.playable).toList();
+      if (!queue.contains(ch)) {
+        queue = _allChannels.where((c) => c.playable).toList();
+      }
+      final idx = queue.indexOf(ch);
+      final playlist = queue.map(Playable.fromChannel).toList();
       Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => PlayerPage(playable: Playable.fromChannel(ch))),
+        MaterialPageRoute(
+          builder: (_) => PlayerPage(
+            playable: Playable.fromChannel(
+              ch,
+              playlist: playlist,
+              index: idx < 0 ? 0 : idx,
+            ),
+          ),
+        ),
       );
     } else {
       showDialog<void>(
@@ -969,9 +995,23 @@ class PlayerPage extends StatefulWidget {
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends State<PlayerPage> {
+class _PlayerPageState extends State<PlayerPage>
+    with WidgetsBindingObserver {
   VideoPlayerController? _controller;
+  late Playable _current;
+  int _index = 0;
+  int _session = 0; // بيبطل أي محاولة قديمة لما ننقل قناة أو نخرج
   bool _loading = true;
+  bool _buffering = false;
+  bool _reconnecting = false;
+  bool _userPaused = false;
+  int _reconnectRound = 0;
+  DateTime? _bufferingSince;
+  DateTime? _stableSince;
+  DateTime _lastWakelock = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _watchdog;
+  Timer? _toastTimer;
+  String? _toast;
   String? _error;
   bool _showControls = true;
   Timer? _hideTimer;
@@ -982,27 +1022,87 @@ class _PlayerPageState extends State<PlayerPage> {
   DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
   bool _resumed = false;
 
-  Playable get _p => widget.playable;
+  Playable get _p => _current;
+  List<Playable> get _queue => widget.playable.playlist;
+  bool get _hasQueue => _queue.length > 1;
 
   @override
   void initState() {
     super.initState();
+    _current = widget.playable;
+    if (_queue.isNotEmpty) {
+      _index = widget.playable.index.clamp(0, _queue.length - 1);
+      _current = _queue[_index];
+    }
+    WidgetsBinding.instance.addObserver(this);
+    // الشاشة تفضل شغالة طول ما المشغل مفتوح (قناة/فيلم/مسلسل/ميديا)،
+    // وبتتفك في dispose لما يخرج من المشغل.
+    _keepScreenOn();
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
       DeviceOrientation.portraitUp,
     ]);
+    _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _watch());
     _start(_p.url);
     _loadVariants();
   }
 
+  void _keepScreenOn() {
+    _lastWakelock = DateTime.now();
+    WakelockPlus.enable().catchError((_) {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // ما نوقفش البث لما البرنامج يتصغر مؤقتًا؛ ولما نرجع نكمل لو كان شغال.
+    if (state == AppLifecycleState.resumed) {
+      _keepScreenOn();
+    }
+    if (state == AppLifecycleState.resumed && !_userPaused) {
+      final c = _controller;
+      if (c != null &&
+          c.value.isInitialized &&
+          !c.value.isPlaying &&
+          _error == null &&
+          !_loading) {
+        c.play().catchError((_) {});
+      }
+    }
+  }
+
+  /// روابط بديلة للبث المباشر: لو الرابط .ts نجرب .m3u8 والعكس،
+  /// لأن سيرفرات كتير بتشتغل بصيغة وبتفشل بالتانية على نفس القناة.
+  List<String> _candidateUrls(String url, {bool allowAlternate = true}) {
+    final out = <String>[url];
+    if (!allowAlternate || !_p.isLive || _p.isFile) return out;
+    final uri = Uri.tryParse(url);
+    if (uri == null) return out;
+    final path = uri.path;
+    final lower = path.toLowerCase();
+    String? altPath;
+    if (lower.endsWith('.ts')) {
+      altPath = '${path.substring(0, path.length - 3)}.m3u8';
+    } else if (lower.endsWith('.m3u8')) {
+      altPath = '${path.substring(0, path.length - 5)}.ts';
+    }
+    if (altPath != null) {
+      out.add(uri.replace(path: altPath).toString());
+    }
+    return out;
+  }
+
   Future<void> _loadVariants() async {
-    if (!_p.url.contains('.m3u8')) return;
+    final url = _p.url;
+    if (!url.contains('.m3u8')) return;
+    final session = _session;
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
     try {
-      final request = await client.getUrl(Uri.parse(_p.url));
-      request.headers.set(HttpHeaders.userAgentHeader, 'SmakovicTV/1.1');
+      final request = await client.getUrl(Uri.parse(url));
+      request.followRedirects = true;
+      request.headers.set(HttpHeaders.userAgentHeader,
+          _kStreamHeaders['User-Agent']!);
       final response =
           await request.close().timeout(const Duration(seconds: 15));
       if (response.statusCode != 200) return;
@@ -1010,8 +1110,8 @@ class _PlayerPageState extends State<PlayerPage> {
           .transform(utf8.decoder)
           .join()
           .timeout(const Duration(seconds: 15));
-      final variants = parseHlsVariants(body, _p.url);
-      if (mounted && variants.length > 1) {
+      final variants = parseHlsVariants(body, url);
+      if (mounted && session == _session && variants.length > 1) {
         setState(() => _variants = variants);
       }
     } catch (_) {
@@ -1021,26 +1121,96 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Future<void> _start(String url, {Duration? seekTo}) async {
+  /// تشغيل مع إعادة محاولات متدرجة وصيغة بديلة، ورسالة الخطأ ما تظهرش
+  /// غير بعد ما كل المحاولات تخلص.
+  Future<void> _start(
+    String url, {
+    Duration? seekTo,
+    bool allowAlternate = true,
+    bool manual = false,
+  }) async {
+    final session = ++_session;
+    if (manual) _reconnectRound = 0;
+    _userPaused = false;
     if (mounted) {
       setState(() {
         _loading = true;
+        _buffering = true;
         _error = null;
       });
     }
+    final candidates = _candidateUrls(url, allowAlternate: allowAlternate);
+    // جولة أولى بالترتيب، وجولة تانية بالعكس بعد وقفة قصيرة.
+    final attempts = <String>[
+      ...candidates,
+      if (candidates.length > 1) ...candidates.reversed,
+    ];
+    final maxAttempts = _p.isFile ? 1 : attempts.length;
+    for (var i = 0; i < maxAttempts; i++) {
+      if (i > 0) {
+        // وقفة متدرجة بين المحاولات من غير ما نزعج المستخدم.
+        await Future<void>.delayed(
+            Duration(milliseconds: i == 1 ? 400 : 1500));
+        if (!mounted || session != _session) return;
+      }
+      final ok = await _tryPlay(attempts[i], session, seekTo: seekTo);
+      if (!mounted || session != _session) return;
+      if (ok) {
+        setState(() {
+          _loading = false;
+          _reconnecting = false;
+        });
+        _armHide();
+        return;
+      }
+    }
+    if (!mounted || session != _session) return;
+    setState(() {
+      _loading = false;
+      _buffering = false;
+      _reconnecting = false;
+      _error = _errorText(url);
+    });
+  }
+
+  Future<bool> _tryPlay(String url, int session,
+      {Duration? seekTo}) async {
     final old = _controller;
+    final lower = url.toLowerCase();
     final controller = _p.isFile
-        ? VideoPlayerController.file(File(_p.filePath),
-            videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false))
+        ? VideoPlayerController.file(
+            File(_p.filePath),
+            videoPlayerOptions: VideoPlayerOptions(
+              mixWithOthers: false,
+              allowBackgroundPlayback: true,
+            ),
+          )
         : VideoPlayerController.networkUrl(
             Uri.parse(url),
-            videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+            httpHeaders: _kStreamHeaders,
+            formatHint: lower.contains('.m3u8')
+                ? VideoFormat.hls
+                : (lower.contains('.mpd') ? VideoFormat.dash : null),
+            videoPlayerOptions: VideoPlayerOptions(
+              mixWithOthers: false,
+              allowBackgroundPlayback: true,
+            ),
           );
     _controller = controller;
     controller.addListener(_onTick);
-    await old?.dispose();
+    if (old != null) {
+      old.removeListener(_onTick);
+      unawaited(old.dispose().catchError((_) {}));
+    }
     try {
-      await controller.initialize().timeout(const Duration(seconds: 35));
+      await controller
+          .initialize()
+          .timeout(Duration(seconds: _p.isLive ? 14 : 30));
+      if (!mounted || session != _session) {
+        unawaited(controller.dispose().catchError((_) {}));
+        return false;
+      }
+      if (controller.value.hasError) return false;
       await controller.setLooping(false);
       await controller.setPlaybackSpeed(_speed);
       // استئناف الأفلام والحلقات من مكان ما وقف.
@@ -1060,16 +1230,129 @@ class _PlayerPageState extends State<PlayerPage> {
         await controller.seekTo(target);
       }
       await controller.play();
-      if (!mounted) return;
-      setState(() => _loading = false);
-      _armHide();
+      _bufferingSince = null;
+      _stableSince = DateTime.now();
+      return true;
     } catch (_) {
-      if (!mounted) return;
+      if (identical(_controller, controller)) _controller = null;
+      unawaited(controller.dispose().catchError((_) {}));
+      return false;
+    }
+  }
+
+  /// إعادة اتصال تلقائية لما البث يفصل أو يعلّق، بمحاولات متدرجة.
+  void _scheduleReconnect() {
+    if (!_p.isLive || _userPaused || _reconnecting || _loading) return;
+    if (_reconnectRound >= 5) {
+      if (mounted) {
+        setState(() {
+          _buffering = false;
+          _error = _errorText(_p.url);
+        });
+      }
+      return;
+    }
+    _reconnectRound++;
+    _reconnecting = true;
+    if (mounted) {
       setState(() {
-        _loading = false;
-        _error = _errorText(url);
+        _buffering = true;
+        _error = null;
       });
     }
+    _showToast('بيعيد الاتصال… 📡');
+    final delay = Duration(
+        seconds: _reconnectRound <= 1
+            ? 1
+            : (_reconnectRound == 2
+                ? 2
+                : (_reconnectRound == 3 ? 4 : 8)));
+    final session = _session;
+    Future<void>.delayed(delay, () {
+      if (!mounted || session != _session || _userPaused) {
+        _reconnecting = false;
+        return;
+      }
+      _start(_p.url);
+    });
+  }
+
+  /// مراقبة التعليق: Buffering طويل أو خطأ = إعادة اتصال لوحدها.
+  void _watch() {
+    // تأكيد دوري إن الشاشة ما تطفيش والقناة شغالة.
+    if (DateTime.now().difference(_lastWakelock).inSeconds >= 30) {
+      _keepScreenOn();
+    }
+    final c = _controller;
+    if (c == null || !mounted || _loading || _error != null) return;
+    if (!c.value.isInitialized) return;
+    if (c.value.hasError) {
+      _scheduleReconnect();
+      return;
+    }
+    // ثبات طويل = نصفّر عداد إعادة الاتصال.
+    if (c.value.isPlaying && !c.value.isBuffering) {
+      final since = _stableSince;
+      if (since != null &&
+          DateTime.now().difference(since).inSeconds >= 30) {
+        _reconnectRound = 0;
+      }
+    }
+    if (_p.isLive &&
+        !_userPaused &&
+        c.value.isBuffering &&
+        _bufferingSince != null &&
+        DateTime.now().difference(_bufferingSince!).inSeconds >= 12) {
+      _bufferingSince = null;
+      _scheduleReconnect();
+    }
+  }
+
+  void _showToast(String text) {
+    _toastTimer?.cancel();
+    if (mounted) setState(() => _toast = text);
+    _toastTimer = Timer(const Duration(milliseconds: 2600), () {
+      if (mounted) setState(() => _toast = null);
+    });
+  }
+
+  /// التنقل للقناة اللي قبلها/بعدها من جوه المشغل من غير خروج للقائمة.
+  void _switchChannel(int delta) {
+    if (!_hasQueue) return;
+    _saveResume();
+    _index = (_index + delta) % _queue.length;
+    if (_index < 0) _index += _queue.length;
+    _current = _queue[_index];
+    _variants = <HlsVariant>[];
+    _qualityLabel = 'تلقائي (أعلى جودة)';
+    _resumed = false;
+    _reconnectRound = 0;
+    _reconnecting = false;
+    _showControls = true;
+    _showToast('${_index + 1} • ${_p.name} 📺');
+    _start(_p.url);
+    _loadVariants();
+    _armHide();
+  }
+
+  void _saveResume() {
+    final c = _controller;
+    if (_p.resumeKey == null ||
+        c == null ||
+        !c.value.isInitialized ||
+        c.value.position.inMilliseconds <= 5000) {
+      return;
+    }
+    final pos = c.value.position.inMilliseconds;
+    final dur = c.value.duration.inMilliseconds;
+    final key = 'resume_${_p.resumeKey}';
+    SharedPreferences.getInstance().then((prefs) {
+      if (dur > 0 && pos > dur - 15000) {
+        prefs.remove(key);
+      } else {
+        prefs.setInt(key, pos);
+      }
+    });
   }
 
   String _errorText(String url) {
@@ -1083,14 +1366,36 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
     if (_p.isLive) {
-      return 'البث ما اشتغلش دلوقتي. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني.';
+      return 'البث ما اشتغلش دلوقتي بعد كذا محاولة. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني أو انقل لقناة تانية.';
     }
     return 'الملف ما اشتغلش دلوقتي. ممكن الصيغة مش مدعومة على الجهاز أو الرابط واقف. حاول تاني أو جرّب صيغة تانية.';
   }
 
   void _onTick() {
     final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
+    if (c == null) return;
+    // حالة الـBuffering والخطأ بتتحدث فورًا عشان الشاشة ما تبقاش سودا.
+    final buffering = c.value.isInitialized && c.value.isBuffering;
+    if (buffering && _bufferingSince == null) {
+      _bufferingSince = DateTime.now();
+    } else if (!buffering) {
+      _bufferingSince = null;
+      if (c.value.isPlaying) _stableSince ??= DateTime.now();
+    }
+    if (c.value.hasError && !_loading) {
+      if (_p.isLive) {
+        _scheduleReconnect();
+      } else if (mounted && _error == null) {
+        setState(() {
+          _buffering = false;
+          _error = _errorText(_p.url);
+        });
+      }
+    }
+    if (mounted && buffering != _buffering && _error == null) {
+      setState(() => _buffering = buffering);
+    }
+    if (!c.value.isInitialized) return;
     final nowUi = DateTime.now();
     if (mounted &&
         _showControls &&
@@ -1103,15 +1408,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final now = DateTime.now();
       if (now.difference(_lastResumeSave).inSeconds >= 5) {
         _lastResumeSave = now;
-        final pos = c.value.position.inMilliseconds;
-        final dur = c.value.duration.inMilliseconds;
-        SharedPreferences.getInstance().then((prefs) {
-          if (dur > 0 && pos > dur - 15000) {
-            prefs.remove('resume_${_p.resumeKey}');
-          } else if (pos > 5000) {
-            prefs.setInt('resume_${_p.resumeKey}', pos);
-          }
-        });
+        _saveResume();
       }
     }
   }
@@ -1187,10 +1484,11 @@ class _PlayerPageState extends State<PlayerPage> {
     final pos = _controller?.value.position;
     if (picked == 'auto') {
       setState(() => _qualityLabel = 'تلقائي (أعلى جودة)');
-      await _start(_p.url, seekTo: _p.isLive ? null : pos);
+      await _start(_p.url, seekTo: _p.isLive ? null : pos, manual: true);
     } else if (picked is HlsVariant) {
       setState(() => _qualityLabel = picked.label);
-      await _start(picked.url, seekTo: _p.isLive ? null : pos);
+      await _start(picked.url,
+          seekTo: _p.isLive ? null : pos, allowAlternate: false);
     }
   }
 
@@ -1242,22 +1540,14 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   void dispose() {
+    _session++;
     _hideTimer?.cancel();
+    _watchdog?.cancel();
+    _toastTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    WakelockPlus.disable().catchError((_) {});
+    _saveResume();
     final c = _controller;
-    if (_p.resumeKey != null &&
-        c != null &&
-        c.value.isInitialized &&
-        c.value.position.inMilliseconds > 5000) {
-      final pos = c.value.position.inMilliseconds;
-      final dur = c.value.duration.inMilliseconds;
-      SharedPreferences.getInstance().then((prefs) {
-        if (dur > 0 && pos > dur - 15000) {
-          prefs.remove('resume_${_p.resumeKey}');
-        } else {
-          prefs.setInt('resume_${_p.resumeKey}', pos);
-        }
-      });
-    }
     c?.removeListener(_onTick);
     c?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
@@ -1273,8 +1563,36 @@ class _PlayerPageState extends State<PlayerPage> {
     final isVod = !_p.isLive && duration > Duration.zero;
     return Scaffold(
       backgroundColor: Colors.black,
-      body: GestureDetector(
+      body: Focus(
+        autofocus: true,
+        onKeyEvent: (node, event) {
+          if (event is! KeyDownEvent) return KeyEventResult.ignored;
+          final key = event.logicalKey;
+          if (key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.channelUp ||
+              key == LogicalKeyboardKey.arrowRight) {
+            _switchChannel(1);
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.arrowDown ||
+              key == LogicalKeyboardKey.channelDown ||
+              key == LogicalKeyboardKey.arrowLeft) {
+            _switchChannel(-1);
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: GestureDetector(
         onTap: _toggleControls,
+        onHorizontalDragEnd: (details) {
+          if (!_hasQueue) return;
+          final v = details.primaryVelocity ?? 0;
+          if (v < -300) {
+            _switchChannel(1); // سحب شمال = القناة اللي بعدها
+          } else if (v > 300) {
+            _switchChannel(-1); // سحب يمين = القناة اللي قبلها
+          }
+        },
         onDoubleTapDown: (details) {
           if (!isVod) return;
           final width = MediaQuery.of(context).size.width;
@@ -1293,15 +1611,49 @@ class _PlayerPageState extends State<PlayerPage> {
                   child: VideoPlayer(controller),
                 ),
               ),
-            if (_loading)
-              const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: 14),
-                    Text('بيحمّل…'),
-                  ],
+            if ((_loading || _buffering) && _error == null)
+              Center(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(
+                          color: Color(0xFF22C55E)),
+                      const SizedBox(height: 12),
+                      Text(_reconnecting
+                          ? 'بيعيد الاتصال… 📡'
+                          : 'بيحمّل القناة… 📺'),
+                    ],
+                  ),
+                ),
+              ),
+            if (_toast != null)
+              Positioned(
+                top: 84,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Text(
+                      _toast!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w900),
+                    ),
+                  ),
                 ),
               ),
             if (_error != null)
@@ -1315,10 +1667,23 @@ class _PlayerPageState extends State<PlayerPage> {
                       const SizedBox(height: 12),
                       Text(_error!, textAlign: TextAlign.center),
                       const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: () => _start(_p.url),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('حاول تاني'),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FilledButton.icon(
+                            onPressed: () => _start(_p.url, manual: true),
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('حاول تاني'),
+                          ),
+                          if (_hasQueue) ...[
+                            const SizedBox(width: 10),
+                            FilledButton.tonalIcon(
+                              onPressed: () => _switchChannel(1),
+                              icon: const Icon(Icons.skip_next),
+                              label: const Text('القناة اللي بعدها'),
+                            ),
+                          ],
+                        ],
                       ),
                     ],
                   ),
@@ -1369,7 +1734,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               ),
-            if (_showControls && ready)
+            if (_showControls && (ready || _hasQueue))
               Positioned(
                 bottom: 0,
                 left: 0,
@@ -1421,21 +1786,41 @@ class _PlayerPageState extends State<PlayerPage> {
                               onPressed: () => _seekBy(-10),
                             ),
                           const SizedBox(width: 10),
+                          if (_hasQueue)
+                            IconButton.filledTonal(
+                              iconSize: 28,
+                              tooltip: 'القناة اللي قبلها',
+                              icon: const Icon(Icons.skip_previous),
+                              onPressed: () => _switchChannel(-1),
+                            ),
+                          const SizedBox(width: 10),
                           IconButton.filled(
                             iconSize: 34,
-                            icon: Icon(controller.value.isPlaying
+                            icon: Icon(ready && controller.value.isPlaying
                                 ? Icons.pause
                                 : Icons.play_arrow),
-                            onPressed: () async {
-                              if (controller.value.isPlaying) {
-                                await controller.pause();
-                              } else {
-                                await controller.play();
-                              }
-                              if (mounted) setState(() {});
-                              _armHide();
-                            },
+                            onPressed: !ready
+                                ? null
+                                : () async {
+                                    if (controller.value.isPlaying) {
+                                      _userPaused = true;
+                                      await controller.pause();
+                                    } else {
+                                      _userPaused = false;
+                                      await controller.play();
+                                    }
+                                    if (mounted) setState(() {});
+                                    _armHide();
+                                  },
                           ),
+                          const SizedBox(width: 10),
+                          if (_hasQueue)
+                            IconButton.filledTonal(
+                              iconSize: 28,
+                              tooltip: 'القناة اللي بعدها',
+                              icon: const Icon(Icons.skip_next),
+                              onPressed: () => _switchChannel(1),
+                            ),
                           const SizedBox(width: 10),
                           if (isVod)
                             IconButton.filledTonal(
@@ -1449,18 +1834,22 @@ class _PlayerPageState extends State<PlayerPage> {
                             iconSize: 24,
                             tooltip: 'إعادة تحميل',
                             icon: const Icon(Icons.refresh),
-                            onPressed: () => _start(_p.url),
+                            onPressed: () => _start(_p.url, manual: true),
                           ),
                           const SizedBox(width: 10),
                           IconButton.filledTonal(
                             iconSize: 24,
                             tooltip: 'كتم الصوت',
-                            icon: Icon(controller.value.volume == 0
+                            icon: Icon(ready && controller.value.volume == 0
                                 ? Icons.volume_off
                                 : Icons.volume_up),
-                            onPressed: () async {
-                              await controller.setVolume(
-                                  controller.value.volume == 0 ? 1 : 0);
+                            onPressed: !ready
+                                ? null
+                                : () async {
+                                    await controller.setVolume(
+                                        controller.value.volume == 0
+                                            ? 1
+                                            : 0);
                               if (mounted) setState(() {});
                               _armHide();
                             },
@@ -1493,6 +1882,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
               ),
           ],
+        ),
         ),
       ),
     );
@@ -1778,6 +2168,9 @@ class Playable {
   final bool isLive;
   final String? resumeKey; // للأفلام والحلقات: استئناف من مكان ما وقف
   final String? poster;
+  // قائمة القنوات للتنقل جوه المشغل (قبلها/بعدها) وترتيب القناة الحالية فيها.
+  final List<Playable> playlist;
+  final int index;
   const Playable({
     required this.name,
     required this.url,
@@ -1785,10 +2178,17 @@ class Playable {
     this.isLive = true,
     this.resumeKey,
     this.poster,
+    this.playlist = const <Playable>[],
+    this.index = 0,
   });
   bool get isFile => url.startsWith('/') || url.startsWith('file://');
   String get filePath => url.startsWith('file://') ? url.substring(7) : url;
-  factory Playable.fromChannel(Channel ch) => Playable(
+  factory Playable.fromChannel(
+    Channel ch, {
+    List<Playable> playlist = const <Playable>[],
+    int index = 0,
+  }) =>
+      Playable(
         name: ch.name,
         url: ch.stream ?? '',
         subtitle: ch.isUser
@@ -1796,6 +2196,8 @@ class Playable {
             : 'بث رسمي مباشر • نايل سات ${ch.freq}',
         isLive: true,
         poster: ch.logo,
+        playlist: playlist,
+        index: index,
       );
 }
 
@@ -2678,31 +3080,57 @@ Future<bool> _toggleStoredFav(String profile, XtreamItem item) async {
   return !exists;
 }
 
+Playable _xtreamPlayable(
+  XtreamClient client,
+  XtreamItem item, {
+  String subtitle = '',
+}) {
+  return Playable(
+    name: item.name,
+    url: client.streamUrl(item),
+    subtitle: subtitle.isNotEmpty
+        ? subtitle
+        : (item.type == 'live'
+            ? 'بث مباشر 📡'
+            : item.type == 'movie'
+                ? 'فيلم 🎬'
+                : 'مسلسل 📺'),
+    isLive: item.type == 'live',
+    resumeKey: item.type == 'live' ? null : 'xt_${item.type}_${item.id}',
+    poster: item.image.isEmpty ? null : item.image,
+  );
+}
+
 void _playXtream(
   BuildContext context,
   XtreamClient client,
   XtreamItem item,
   String profile, {
   String subtitle = '',
+  List<XtreamItem>? queue,
 }) {
   _pushRecent(profile, item);
+  // قائمة التنقل للقنوات المباشرة بس، بنفس ترتيب الشاشة اللي فتح منها.
+  final liveQueue = (queue ?? const <XtreamItem>[])
+      .where((e) => e.type == 'live')
+      .toList();
+  final idx = liveQueue.indexWhere((e) => e.id == item.id);
+  final playlist = (item.type == 'live' && liveQueue.length > 1 && idx >= 0)
+      ? liveQueue.map((e) => _xtreamPlayable(client, e)).toList()
+      : const <Playable>[];
+  final base = _xtreamPlayable(client, item, subtitle: subtitle);
   Navigator.of(context).push(
     MaterialPageRoute(
       builder: (_) => PlayerPage(
         playable: Playable(
-          name: item.name,
-          url: client.streamUrl(item),
-          subtitle: subtitle.isNotEmpty
-              ? subtitle
-              : (item.type == 'live'
-                  ? 'بث مباشر 📡'
-                  : item.type == 'movie'
-                      ? 'فيلم 🎬'
-                      : 'مسلسل 📺'),
-          isLive: item.type == 'live',
-          resumeKey:
-              item.type == 'live' ? null : 'xt_${item.type}_${item.id}',
-          poster: item.image.isEmpty ? null : item.image,
+          name: base.name,
+          url: base.url,
+          subtitle: base.subtitle,
+          isLive: base.isLive,
+          resumeKey: base.resumeKey,
+          poster: base.poster,
+          playlist: playlist,
+          index: idx < 0 ? 0 : idx,
         ),
       ),
     ),
@@ -2808,7 +3236,7 @@ class _IptvHomeState extends State<_IptvHome> {
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
                   child: InkWell(
-                    onTap: () => _openItem(context, item),
+                    onTap: () => _openItem(context, item, items),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -2842,7 +3270,8 @@ class _IptvHomeState extends State<_IptvHome> {
     );
   }
 
-  void _openItem(BuildContext context, XtreamItem item) {
+  void _openItem(BuildContext context, XtreamItem item,
+      [List<XtreamItem>? queue]) {
     if (item.type == 'series') {
       Navigator.of(context).push(MaterialPageRoute(
         builder: (_) => _SeriesDetailPage(
@@ -2854,7 +3283,8 @@ class _IptvHomeState extends State<_IptvHome> {
             client: widget.client, item: item, profile: widget.profile),
       ));
     } else {
-      _playXtream(context, widget.client, item, widget.profile);
+      _playXtream(context, widget.client, item, widget.profile,
+          queue: queue);
     }
   }
 
@@ -3065,7 +3495,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
             client: widget.client, item: item, profile: widget.profile),
       ));
     } else {
-      _playXtream(context, widget.client, item, widget.profile);
+      _playXtream(context, widget.client, item, widget.profile,
+          queue: _visible);
     }
   }
 
@@ -3127,7 +3558,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
                   onPressed: () {
                     Navigator.pop(ctx);
                     _playXtream(outerContext, widget.client, item,
-                        widget.profile);
+                        widget.profile,
+                        queue: _visible);
                   },
                   icon: const Icon(Icons.play_arrow),
                   label: const Text('شغّل القناة'),
@@ -3474,7 +3906,8 @@ class _EpgPageState extends State<_EpgPage> {
               ),
               trailing: const Icon(Icons.play_circle_fill,
                   color: Color(0xFF22C55E)),
-              onTap: () => _playXtream(context, widget.client, ch, widget.profile),
+              onTap: () => _playXtream(context, widget.client, ch, widget.profile,
+                      queue: widget.channels),
             ),
           );
         },
@@ -4083,7 +4516,8 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
                         profile: widget.profile),
                   ));
                 } else {
-                  _playXtream(context, widget.client, item, widget.profile);
+                  _playXtream(context, widget.client, item, widget.profile,
+                      queue: _favs);
                 }
               },
               child: Column(
