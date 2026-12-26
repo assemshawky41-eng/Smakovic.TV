@@ -6,6 +6,7 @@ import 'package:fvp/fvp.dart' as fvp;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -29,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.4.0+11';
+const String kAppVersion = '1.4.1+12';
 
 /// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
 /// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
@@ -314,39 +315,65 @@ class M3uParsed {
   const M3uParsed(this.channels, this.epgUrl);
 }
 
-/// Parser كامل لملف M3U بتاع المستخدم نفسه، بكل الصيغ الشائعة:
+/// Parser تدريجي لملف M3U بتاع المستخدم نفسه، سطر بسطر، من غير
+/// تحميل النص كله في الذاكرة ومن غير أي حد لعدد القنوات:
 /// #EXTINF بخصائص بعلامات تنصيص أو من غير، tvg-id/tvg-name/tvg-logo/
 /// group-title، #EXTGRP، #EXTVLCOPT (User-Agent/Referer)، #EXTHTTP،
 /// روابط بهيدرز بعد علامة |، روابط من غير اسم (الاسم من الرابط)،
 /// ورابط دليل البرامج x-tvg-url من سطر #EXTM3U. الترتيب الأصلي
 /// بيتحفظ زي ما هو في الملف، والأقسام من group-title/#EXTGRP.
-M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
-  final out = <Channel>[];
-  final seen = <String>{};
-  var epgUrl = '';
-  String? pendingName;
-  String? pendingGroup;
-  String? currentGroup;
-  String? pendingLogo;
-  var pendingTvgId = '';
-  var pendingHeaders = <String, String>{};
-  final attrRe = RegExp(
+/// لو [retainChannels] مقفولة القنوات بتتبعت لـ[onChannel] بس
+/// (للحفظ التدريجي في ملف) ومش بتتخزن في الذاكرة.
+class M3uStreamParser {
+  M3uStreamParser({
+    this.baseUrl = '',
+    this.onChannel,
+    this.retainChannels = true,
+  });
+
+  final String baseUrl;
+  final void Function(Channel channel)? onChannel;
+  final bool retainChannels;
+  final List<Channel> channels = <Channel>[];
+  final Set<int> _seen = <int>{};
+  String epgUrl = '';
+  int count = 0;
+  bool sawExtInf = false;
+  bool sawHlsMarker = false;
+
+  String? _pendingName;
+  String? _pendingGroup;
+  String? _currentGroup;
+  String? _pendingLogo;
+  String _pendingTvgId = '';
+  Map<String, String> _pendingHeaders = <String, String>{};
+
+  static final RegExp _attrRe = RegExp(
       r'''([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))''');
 
-  void resetPending() {
-    pendingName = null;
-    pendingGroup = null;
-    pendingLogo = null;
-    pendingTvgId = '';
-    pendingHeaders = <String, String>{};
+  void _resetPending() {
+    _pendingName = null;
+    _pendingGroup = null;
+    _pendingLogo = null;
+    _pendingTvgId = '';
+    _pendingHeaders = <String, String>{};
   }
 
-  for (final rawLine
-      in text.replaceAll('\uFEFF', '').split(RegExp(r'\r?\n'))) {
-    final line = rawLine.trim();
-    if (line.isEmpty) continue;
+  static int _hash(String v) {
+    // FNV-1a: مفتاح منع تكرار خفيف بدل تخزين كل رابط كنص.
+    var h = 0x811c9dc5;
+    for (final c in v.codeUnits) {
+      h ^= c;
+      h = (h * 0x01000193) & 0x7fffffffffffffff;
+    }
+    return h;
+  }
+
+  void addLine(String rawLine) {
+    final line = rawLine.replaceAll('\uFEFF', '').trim();
+    if (line.isEmpty) return;
     if (line.startsWith('#EXTM3U')) {
-      for (final m in attrRe.allMatches(line)) {
+      for (final m in _attrRe.allMatches(line)) {
         final k = m.group(1)!.toLowerCase();
         final v = (m.group(2) ?? m.group(3) ?? m.group(4) ?? '').trim();
         if ((k == 'x-tvg-url' || k == 'url-tvg' || k == 'tvg-url') &&
@@ -354,11 +381,16 @@ M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
           epgUrl = v.split(',').first.trim();
         }
       }
-      continue;
+      return;
+    }
+    if (line.startsWith('#EXT-X-')) {
+      sawHlsMarker = true;
+      return;
     }
     if (line.startsWith('#EXTINF')) {
+      sawExtInf = true;
       final attrs = <String, String>{};
-      for (final m in attrRe.allMatches(line)) {
+      for (final m in _attrRe.allMatches(line)) {
         attrs[m.group(1)!.toLowerCase()] =
             (m.group(2) ?? m.group(3) ?? m.group(4) ?? '').trim();
       }
@@ -374,26 +406,25 @@ M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
           break;
         }
       }
-      pendingName = displayName.isNotEmpty
+      _pendingName = displayName.isNotEmpty
           ? displayName
           : (attrs['tvg-name'] ?? attrs['name'] ?? '').trim();
-      pendingGroup =
-          (attrs['group-title'] ?? attrs['group'] ?? '').trim();
-      if (pendingGroup!.isEmpty) pendingGroup = currentGroup;
-      pendingTvgId = (attrs['tvg-id'] ?? attrs['tvg_id'] ?? '').trim();
+      _pendingGroup = (attrs['group-title'] ?? attrs['group'] ?? '').trim();
+      if (_pendingGroup!.isEmpty) _pendingGroup = _currentGroup;
+      _pendingTvgId = (attrs['tvg-id'] ?? attrs['tvg_id'] ?? '').trim();
       final logo = (attrs['tvg-logo'] ?? attrs['logo'] ?? '').trim();
       final logoUri = Uri.tryParse(logo);
-      pendingLogo = (logoUri != null &&
+      _pendingLogo = (logoUri != null &&
               (logoUri.scheme == 'http' || logoUri.scheme == 'https') &&
               logoUri.host.isNotEmpty)
           ? logo
           : null;
-      continue;
+      return;
     }
     if (line.startsWith('#EXTGRP:')) {
-      currentGroup = line.substring('#EXTGRP:'.length).trim();
-      if (pendingName != null) pendingGroup = currentGroup;
-      continue;
+      _currentGroup = line.substring('#EXTGRP:'.length).trim();
+      if (_pendingName != null) _pendingGroup = _currentGroup;
+      return;
     }
     if (line.startsWith('#EXTVLCOPT:')) {
       final opt = line.substring('#EXTVLCOPT:'.length).trim();
@@ -402,13 +433,13 @@ M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
         final k = opt.substring(0, eq).trim().toLowerCase();
         final v = opt.substring(eq + 1).trim();
         if (k == 'http-user-agent' && v.isNotEmpty) {
-          pendingHeaders['User-Agent'] = v;
+          _pendingHeaders['User-Agent'] = v;
         } else if ((k == 'http-referrer' || k == 'http-referer') &&
             v.isNotEmpty) {
-          pendingHeaders['Referer'] = v;
+          _pendingHeaders['Referer'] = v;
         }
       }
-      continue;
+      return;
     }
     if (line.startsWith('#EXTHTTP:')) {
       try {
@@ -418,17 +449,17 @@ M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
             final key = k.toString().trim();
             final val = v.toString().trim();
             if (key.isNotEmpty && val.isNotEmpty) {
-              pendingHeaders[key] = val;
+              _pendingHeaders[key] = val;
             }
           });
         }
       } catch (_) {}
-      continue;
+      return;
     }
-    if (line.startsWith('#')) continue;
+    if (line.startsWith('#')) return;
     // رابط بهيدرز بعد علامة | زي: url|User-Agent=X&Referer=Y
     var url = line;
-    final headers = Map<String, String>.from(pendingHeaders);
+    final headers = Map<String, String>.from(_pendingHeaders);
     final pipe = line.indexOf('|');
     if (pipe > 0) {
       url = line.substring(0, pipe).trim();
@@ -458,25 +489,34 @@ M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
             uri.scheme == 'rtsp' ||
             uri.scheme == 'rtmp') ||
         uri.host.isEmpty) {
-      resetPending();
-      continue;
+      _resetPending();
+      return;
     }
-    final name = (pendingName == null || pendingName!.isEmpty)
+    final name = (_pendingName == null || _pendingName!.isEmpty)
         ? _nameFromUrl(url)
-        : pendingName!;
-    final group = (pendingGroup == null || pendingGroup!.isEmpty)
-        ? (currentGroup == null || currentGroup!.isEmpty
+        : _pendingName!;
+    final group = (_pendingGroup == null || _pendingGroup!.isEmpty)
+        ? (_currentGroup == null || _currentGroup!.isEmpty
             ? 'قائمتي'
-            : currentGroup!)
-        : pendingGroup!;
-    if (seen.add('$url|$pendingName')) {
-      out.add(Channel(name, group, 'من قائمتك', url, pendingLogo, true,
-          m3uKind(group, name, url), pendingTvgId, headers));
+            : _currentGroup!)
+        : _pendingGroup!;
+    if (_seen.add(_hash('$url|$_pendingName'))) {
+      final channel = Channel(name, group, 'من قائمتك', url, _pendingLogo,
+          true, m3uKind(group, name, url), _pendingTvgId, headers);
+      count++;
+      if (retainChannels) channels.add(channel);
+      onChannel?.call(channel);
     }
-    resetPending();
-    if (out.length >= 20000) break;
+    _resetPending();
   }
-  return M3uParsed(out, epgUrl);
+}
+
+M3uParsed parseM3uFull(String text, {String baseUrl = ''}) {
+  final parser = M3uStreamParser(baseUrl: baseUrl);
+  for (final line in const LineSplitter().convert(text)) {
+    parser.addLine(line);
+  }
+  return M3uParsed(parser.channels, parser.epgUrl);
 }
 
 List<Channel> parseM3u(String text) => parseM3uFull(text).channels;
@@ -504,32 +544,221 @@ String singleM3u8AsM3u(String url, String name) {
       '$url\n';
 }
 
+/// كتابة قناة واحدة بصيغة M3U نظيفة برابط مطلق.
+void writeChannelM3u(StringSink b, Channel c) {
+  String esc(String v) => v.replaceAll('"', "'");
+  b.write('#EXTINF:-1');
+  if (c.tvgId.isNotEmpty) b.write(' tvg-id="${esc(c.tvgId)}"');
+  if (c.logo != null && c.logo!.isNotEmpty) {
+    b.write(' tvg-logo="${esc(c.logo!)}"');
+  }
+  b.write(' group-title="${esc(c.category)}"');
+  b.writeln(',${c.name.replaceAll(RegExp(r'[\r\n]'), ' ')}');
+  c.headers.forEach((k, v) {
+    if (k.toLowerCase() == 'user-agent') {
+      b.writeln('#EXTVLCOPT:http-user-agent=$v');
+    } else if (k.toLowerCase() == 'referer' ||
+        k.toLowerCase() == 'referrer') {
+      b.writeln('#EXTVLCOPT:http-referrer=$v');
+    }
+  });
+  b.writeln(c.stream ?? '');
+}
+
 /// إعادة كتابة القنوات كقائمة M3U نظيفة بروابط مطلقة (لما القائمة
 /// الأصلية فيها روابط نسبية، عشان تفضل شغالة بعد الحفظ).
 String channelsToM3u(List<Channel> channels, String epgUrl) {
   final b = StringBuffer('#EXTM3U');
   if (epgUrl.isNotEmpty) b.write(' x-tvg-url="$epgUrl"');
   b.writeln();
-  String esc(String v) => v.replaceAll('"', "'");
   for (final c in channels) {
-    b.write('#EXTINF:-1');
-    if (c.tvgId.isNotEmpty) b.write(' tvg-id="${esc(c.tvgId)}"');
-    if (c.logo != null && c.logo!.isNotEmpty) {
-      b.write(' tvg-logo="${esc(c.logo!)}"');
-    }
-    b.write(' group-title="${esc(c.category)}"');
-    b.writeln(',${c.name.replaceAll(RegExp(r'[\r\n]'), ' ')}');
-    c.headers.forEach((k, v) {
-      if (k.toLowerCase() == 'user-agent') {
-        b.writeln('#EXTVLCOPT:http-user-agent=$v');
-      } else if (k.toLowerCase() == 'referer' ||
-          k.toLowerCase() == 'referrer') {
-        b.writeln('#EXTVLCOPT:http-referrer=$v');
-      }
-    });
-    b.writeln(c.stream ?? '');
+    writeChannelM3u(b, c);
   }
   return b.toString();
+}
+
+/// تقدم جلب/تحليل قائمة: بايتات وصلت وعدد قنوات اتلقى لحد دلوقتي.
+typedef M3uProgressCallback = void Function(int bytes, int channels);
+
+/// نتيجة جلب قائمة: القنوات محفوظة مضغوطة في ملف مؤقت جاهز يتنقل
+/// لمكان الحفظ الدائم، من غير ما النص كله يقعد في الذاكرة.
+class M3uFetchResult {
+  final int count;
+  final String epgUrl;
+  final String source;
+  final String tempPath;
+  final bool isHlsStream;
+  const M3uFetchResult({
+    required this.count,
+    required this.epgUrl,
+    required this.source,
+    required this.tempPath,
+    this.isHlsStream = false,
+  });
+}
+
+/// كاتب تدريجي: قنوات M3U بتتكتب مضغوطة (gzip) في ملف أول بأول.
+class M3uTempWriter {
+  M3uTempWriter._(this.file, this._fileSink, this._gzipSink);
+
+  final File file;
+  final IOSink _fileSink;
+  final Sink<List<int>> _gzipSink;
+  final StringBuffer _buf = StringBuffer();
+  int count = 0;
+  bool _closed = false;
+
+  static Future<M3uTempWriter> create() async {
+    final dir = await getTemporaryDirectory();
+    final file = File(
+        '${dir.path}/smakovic_m3u_${DateTime.now().microsecondsSinceEpoch}.m3u.gz');
+    final fileSink = file.openWrite();
+    final gzipSink = gzip.encoder.startChunkedConversion(fileSink);
+    final writer = M3uTempWriter._(file, fileSink, gzipSink);
+    writer._buf.writeln('#EXTM3U');
+    return writer;
+  }
+
+  void _flush() {
+    if (_buf.isEmpty) return;
+    _gzipSink.add(utf8.encode(_buf.toString()));
+    _buf.clear();
+  }
+
+  void addChannel(Channel channel) {
+    count++;
+    writeChannelM3u(_buf, channel);
+    if (_buf.length >= 65536) _flush();
+  }
+
+  Future<String> close() async {
+    if (!_closed) {
+      _closed = true;
+      _flush();
+      _gzipSink.close();
+      await _fileSink.flush();
+      await _fileSink.close();
+    }
+    return file.path;
+  }
+
+  Future<void> abort() async {
+    try {
+      if (!_closed) {
+        _closed = true;
+        _gzipSink.close();
+        await _fileSink.close();
+      }
+    } catch (_) {}
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+}
+
+/// تحليل سطور M3U تدريجيًا وحفظ القنوات مضغوطة في ملف مؤقت.
+/// بيكتشف صفحة الويب ورد JSON وبث HLS المباشر من أول سطور.
+Future<M3uFetchResult> parseM3uLinesToTemp(
+  Stream<String> lines, {
+  String baseUrl = '',
+  String source = '',
+  M3uProgressCallback? onProgress,
+  int Function()? bytesSoFar,
+}) async {
+  final writer = await M3uTempWriter.create();
+  final parser = M3uStreamParser(
+    baseUrl: baseUrl,
+    retainChannels: false,
+    onChannel: writer.addChannel,
+  );
+  var sawMeaningful = false;
+  var lineNo = 0;
+  try {
+    await for (final raw in lines) {
+      lineNo++;
+      final line = raw.trim();
+      if (line.isNotEmpty && !sawMeaningful) {
+        sawMeaningful = true;
+        final lower = line.toLowerCase();
+        if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+          throw const PlaylistFetchException(
+              'الرابط ده بيفتح صفحة ويب مش قائمة قنوات. حط رابط القائمة نفسه (get.php أو .m3u أو .m3u8) مش رابط موقع.');
+        }
+        if (line.startsWith('{') || line.startsWith('[')) {
+          throw const PlaylistFetchException(
+              'السيرفر رد برسالة بدل القائمة، غالبًا بيانات الاشتراك غلط أو خلص. راجع اسم المستخدم وكلمة السر في الرابط.');
+        }
+      }
+      parser.addLine(raw);
+      if (parser.sawHlsMarker && !parser.sawExtInf) {
+        // بث HLS مباشر (قناة واحدة) مش قائمة.
+        await writer.abort();
+        return M3uFetchResult(
+          count: 0,
+          epgUrl: '',
+          source: source,
+          tempPath: '',
+          isHlsStream: true,
+        );
+      }
+      if (lineNo % 2000 == 0) {
+        onProgress?.call(bytesSoFar?.call() ?? 0, parser.count);
+        // تنفيس للواجهة عشان ما تهنجش مع القوائم الضخمة.
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+  } catch (_) {
+    await writer.abort();
+    rethrow;
+  }
+  if (!sawMeaningful) {
+    await writer.abort();
+    throw const PlaylistFetchException(
+        'السيرفر رد بقائمة فاضية. اتأكد إن الاشتراك شغال وإن الرابط فيه بياناتك صح.');
+  }
+  if (parser.count == 0) {
+    await writer.abort();
+    throw const PlaylistFetchException(
+        'وصلنا للسيرفر بس الرد مفيهوش قنوات. اتأكد إن الرابط رابط قائمة M3U كاملة مش رابط قناة واحدة بصيغة تانية.');
+  }
+  onProgress?.call(bytesSoFar?.call() ?? 0, parser.count);
+  final path = await writer.close();
+  return M3uFetchResult(
+    count: parser.count,
+    epgUrl: parser.epgUrl,
+    source: source,
+    tempPath: path,
+  );
+}
+
+/// حفظ قنوات جاهزة (لصق) مضغوطة في ملف مؤقت، تدريجيًا.
+Future<M3uFetchResult> writeChannelsToTemp(
+  List<Channel> channels, {
+  String epgUrl = '',
+  String source = '',
+  M3uProgressCallback? onProgress,
+}) async {
+  final writer = await M3uTempWriter.create();
+  try {
+    for (var i = 0; i < channels.length; i++) {
+      writer.addChannel(channels[i]);
+      if (i % 5000 == 4999) {
+        onProgress?.call(0, i + 1);
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+    onProgress?.call(0, channels.length);
+    final path = await writer.close();
+    return M3uFetchResult(
+      count: channels.length,
+      epgUrl: epgUrl,
+      source: source,
+      tempPath: path,
+    );
+  } catch (_) {
+    await writer.abort();
+    rethrow;
+  }
 }
 
 /// تنظيف رابط القائمة اللي المستخدم لصقه: مسافات، علامات تنصيص،
@@ -588,10 +817,44 @@ String _httpStatusArabic(int code) {
   return 'السيرفر رد بـ HTTP $code بدل القائمة. اتأكد إن الرابط رابط قائمة M3U/M3U8 صح.';
 }
 
-/// جلب نص من رابط واحد مع متابعة إعادة التوجيه يدويًا وفك gzip
-/// حتى لو السيرفر بعته من غير ما يقول، ومهلة طويلة للقوائم الكبيرة.
-Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
-    {bool acceptBadCert = false}) async {
+/// فك gzip لو المحتوى مضغوط من غير هيدر (بيتعرف من أول بايتين)،
+/// مع عدّ البايتات للتقدم. كله Streaming من غير حد لحجم القائمة.
+Stream<List<int>> _maybeGunzip(
+    Stream<List<int>> input, void Function(int total) onBytes) async* {
+  final iterator = StreamIterator<List<int>>(input);
+  final head = <int>[];
+  while (head.length < 2 && await iterator.moveNext()) {
+    head.addAll(iterator.current);
+  }
+  Stream<List<int>> rest() async* {
+    var total = 0;
+    if (head.isNotEmpty) {
+      total += head.length;
+      onBytes(total);
+      yield head;
+    }
+    while (await iterator.moveNext()) {
+      total += iterator.current.length;
+      onBytes(total);
+      yield iterator.current;
+    }
+  }
+
+  if (head.length > 1 && head[0] == 0x1f && head[1] == 0x8b) {
+    yield* rest().transform(gzip.decoder);
+  } else {
+    yield* rest();
+  }
+}
+
+/// جلب قائمة من رابط واحد Streaming: متابعة إعادة التوجيه يدويًا،
+/// فك gzip، وتحليل وحفظ تدريجي في ملف مضغوط. مفيش أي حد للحجم.
+Future<M3uFetchResult> _fetchPlaylistOnce(
+  Uri uri, {
+  bool acceptBadCert = false,
+  String preferredName = '',
+  M3uProgressCallback? onProgress,
+}) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 20)
     ..autoUncompress = true;
@@ -599,8 +862,7 @@ Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
     // سيرفرات IPTV كتير شهادتها منتهية/غير صالحة وبرامج التشغيل
     // التانية بتعديها. بنقبلها بس للسيرفر اللي المستخدم دخّله بنفسه
     // وبعد ما المحاولة العادية فشلت بسبب الشهادة.
-    client.badCertificateCallback =
-        (cert, host, port) => host == uri.host;
+    client.badCertificateCallback = (cert, host, port) => host == uri.host;
   }
   try {
     var current = uri;
@@ -608,17 +870,19 @@ Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
       final request =
           await client.getUrl(current).timeout(const Duration(seconds: 30));
       request.followRedirects = false;
-      request.headers.set(
-          HttpHeaders.userAgentHeader, _kStreamHeaders['User-Agent']!);
-      request.headers.set(HttpHeaders.acceptHeader, '*/*');
       request.headers
-          .set(HttpHeaders.acceptEncodingHeader, 'gzip, deflate');
+          .set(HttpHeaders.userAgentHeader, _kStreamHeaders['User-Agent']!);
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'gzip, deflate');
       request.headers.set(HttpHeaders.acceptLanguageHeader, 'ar,en;q=0.8');
       request.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
       final response =
           await request.close().timeout(const Duration(seconds: 60));
       final code = response.statusCode;
-      if (code == 301 || code == 302 || code == 303 || code == 307 ||
+      if (code == 301 ||
+          code == 302 ||
+          code == 303 ||
+          code == 307 ||
           code == 308) {
         final loc = response.headers.value(HttpHeaders.locationHeader);
         await response.drain<void>().catchError((_) {});
@@ -633,30 +897,41 @@ Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
         await response.drain<void>().catchError((_) {});
         throw PlaylistFetchException(_httpStatusArabic(code));
       }
-      final bytes = <int>[];
-      await for (final chunk
-          in response.timeout(const Duration(seconds: 180))) {
-        bytes.addAll(chunk);
-        if (bytes.length > 64 * 1024 * 1024) {
-          throw const PlaylistFetchException(
-              'القائمة كبيرة أوي (أكتر من 64 ميجا) ومش هنقدر نحفظها على الجهاز.');
-        }
+      var bytes = 0;
+      final charset =
+          (response.headers.contentType?.charset ?? '').toLowerCase();
+      final decoder = (charset.contains('8859') ||
+              charset.contains('windows-125') ||
+              charset.contains('latin'))
+          ? latin1.decoder
+          : const Utf8Decoder(allowMalformed: true);
+      // مهلة خمول بس (مش مهلة إجمالية): القائمة مهما كبرت تكمل
+      // طول ما البايتات بتوصل.
+      final lines = _maybeGunzip(
+        response.timeout(const Duration(seconds: 180)),
+        (total) => bytes = total,
+      ).transform(decoder).transform(const LineSplitter());
+      final result = await parseM3uLinesToTemp(
+        lines,
+        baseUrl: current.toString(),
+        onProgress: onProgress,
+        bytesSoFar: () => bytes,
+      );
+      if (result.isHlsStream) {
+        // بث M3U8 مباشر: قناة واحدة بنفس مميزات M3U.
+        final parsed = parseM3uFull(
+            singleM3u8AsM3u(current.toString(), preferredName));
+        final single = await writeChannelsToTemp(parsed.channels,
+            source: 'رابط M3U8 📡', onProgress: onProgress);
+        return single;
       }
-      var data = bytes;
-      // gzip من غير هيدر: بنتعرف عليه من أول بايتين ونفكه بنفسنا.
-      if (data.length > 2 && data[0] == 0x1f && data[1] == 0x8b) {
-        try {
-          data = gzip.decode(data);
-        } catch (_) {}
-      }
-      var text = utf8.decode(data, allowMalformed: true);
-      // ترميز قديم (latin1) بيطلع علامات استبدال كتير في utf8.
-      if ('\uFFFD'.allMatches(text).length > 20) {
-        try {
-          text = latin1.decode(data);
-        } catch (_) {}
-      }
-      return (text, current);
+      final isM3u8 = current.path.toLowerCase().endsWith('.m3u8');
+      return M3uFetchResult(
+        count: result.count,
+        epgUrl: result.epgUrl,
+        source: isM3u8 ? 'رابط M3U8 📂' : 'رابط M3U 📂',
+        tempPath: result.tempPath,
+      );
     }
     throw const PlaylistFetchException('ما وصلناش للقائمة من الرابط ده.');
   } finally {
@@ -664,11 +939,14 @@ Future<(String, Uri)> _fetchPlaylistTextOnce(Uri uri,
   }
 }
 
-/// جلب قائمة M3U أو بث M3U8 من رابط المستخدم. بترجع نص M3U جاهز
-/// للحفظ ووصف المصدر، أو ترمي PlaylistFetchException برسالة عربية
-/// واضحة بسبب الفشل.
-Future<(String, String)> fetchM3uFromUrl(String rawUrl,
-    {String preferredName = ''}) async {
+/// جلب قائمة M3U أو بث M3U8 من رابط المستخدم Streaming ومن غير
+/// أي حد للحجم أو عدد القنوات. بترجع ملف مضغوط جاهز للحفظ وعدد
+/// القنوات، أو ترمي PlaylistFetchException برسالة عربية واضحة.
+Future<M3uFetchResult> fetchM3uFromUrl(
+  String rawUrl, {
+  String preferredName = '',
+  M3uProgressCallback? onProgress,
+}) async {
   final urlText = normalizePlaylistUrl(rawUrl);
   final uri = Uri.tryParse(urlText);
   if (uri == null ||
@@ -681,49 +959,12 @@ Future<(String, String)> fetchM3uFromUrl(String rawUrl,
   for (final candidate in playlistUrlCandidates(uri)) {
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        final (text, finalUri) = await _fetchPlaylistTextOnce(candidate,
-            acceptBadCert: attempt == 1);
-        final trimmed = text.trim();
-        if (trimmed.isEmpty) {
-          lastError = const PlaylistFetchException(
-              'السيرفر رد بقائمة فاضية. اتأكد إن الاشتراك شغال وإن الرابط فيه بياناتك صح.');
-          break;
-        }
-        final lower = trimmed.toLowerCase();
-        if (lower.startsWith('<!doctype html') ||
-            lower.startsWith('<html')) {
-          lastError = const PlaylistFetchException(
-              'الرابط ده بيفتح صفحة ويب مش قائمة قنوات. حط رابط القائمة نفسه (get.php أو .m3u أو .m3u8) مش رابط موقع.');
-          break;
-        }
-        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-          lastError = const PlaylistFetchException(
-              'السيرفر رد برسالة بدل القائمة، غالبًا بيانات الاشتراك غلط أو خلص. راجع اسم المستخدم وكلمة السر في الرابط.');
-          break;
-        }
-        if (isHlsStreamText(trimmed)) {
-          // بث M3U8 مباشر: قناة واحدة بنفس مميزات M3U.
-          return (
-            singleM3u8AsM3u(candidate.toString(), preferredName),
-            'رابط M3U8 📡'
-          );
-        }
-        final parsed =
-            parseM3uFull(trimmed, baseUrl: finalUri.toString());
-        if (parsed.channels.isEmpty) {
-          lastError = const PlaylistFetchException(
-              'وصلنا للسيرفر بس الرد مفيهوش قنوات. اتأكد إن الرابط رابط قائمة M3U كاملة مش رابط قناة واحدة بصيغة تانية.');
-          break;
-        }
-        final hasRelative = trimmed.split(RegExp(r'\r?\n')).any((l) {
-          final t = l.trim();
-          return t.isNotEmpty && !t.startsWith('#') && !t.contains('://');
-        });
-        final stored = hasRelative
-            ? channelsToM3u(parsed.channels, parsed.epgUrl)
-            : trimmed;
-        final isM3u8 = candidate.path.toLowerCase().endsWith('.m3u8');
-        return (stored, isM3u8 ? 'رابط M3U8 📂' : 'رابط M3U 📂');
+        return await _fetchPlaylistOnce(
+          candidate,
+          acceptBadCert: attempt == 1,
+          preferredName: preferredName,
+          onProgress: onProgress,
+        );
       } on HandshakeException {
         if (attempt == 0) continue; // محاولة تانية بقبول شهادة السيرفر
         lastError = const PlaylistFetchException(
@@ -1015,7 +1256,6 @@ class _HomePageState extends State<HomePage> {
         final key = '${ch.category}|${ch.name}';
         if (!seen.add(key)) continue;
         out.add(ch);
-        if (out.length >= 2000) break;
       }
       // حماية: تحديث ناقص أو بايظ ما يبوظش القائمة الشغالة.
       if (out.length < 10) return null;
@@ -1075,6 +1315,8 @@ class _HomePageState extends State<HomePage> {
       });
       final request = await client.getUrl(uri);
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers
+          .set(HttpHeaders.acceptEncodingHeader, 'gzip, deflate');
       request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       final response =
           await request.close().timeout(const Duration(seconds: 20));
@@ -1182,6 +1424,8 @@ class _HomePageState extends State<HomePage> {
     try {
       final lists = await loadM3uLists();
       final active = await activeM3uList();
+      final channels =
+          active == null ? <Channel>[] : await loadM3uChannels(active);
       if (!mounted) return;
       setState(() {
         _m3uListsCount = lists.length;
@@ -1192,7 +1436,7 @@ class _HomePageState extends State<HomePage> {
           _userM3uName = null;
           if (_category == kCatMyList) _category = 'شغالة الآن ▶️';
         } else {
-          _userChannels = parseM3u(active.text);
+          _userChannels = channels;
           _userM3uSource = active.source;
           _userM3uName = active.name;
           _userM3uAt = active.atMs > 0
@@ -2066,7 +2310,6 @@ class _PlayerPageState extends State<PlayerPage>
         continue;
       }
       out.add((i, item));
-      if (out.length >= 2000) break;
     }
     return out;
   }
@@ -3031,16 +3274,17 @@ class _PlayerPageState extends State<PlayerPage>
 
 
 class M3uImportResult {
-  final List<Channel> channels;
-  final String rawText;
+  final int count;
+  // ملف القائمة المضغوط المؤقت الجاهز يتنقل لمكان الحفظ الدائم.
+  final String tempPath;
   final String source;
   final bool delete;
   final String epgUrl;
   final String sourceUrl;
   final String name;
   const M3uImportResult({
-    required this.channels,
-    required this.rawText,
+    this.count = 0,
+    this.tempPath = '',
     required this.source,
     this.delete = false,
     this.epgUrl = '',
@@ -3081,6 +3325,8 @@ class _M3uImportPageState extends State<M3uImportPage> {
   }
   bool _loading = false;
   String? _error;
+  String? _progress;
+  DateTime _lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void dispose() {
@@ -3090,48 +3336,58 @@ class _M3uImportPageState extends State<M3uImportPage> {
     super.dispose();
   }
 
-  void _finish(String text, String source,
-      {String sourceUrl = '', String baseUrl = ''}) {
-    if (isHlsStreamText(text)) {
-      // محتوى بث M3U8 ملصوق/من ملف: من غير الرابط الأصلي مش هيشتغل،
-      // لأن روابط الجودات جواه نسبية. لو معانا الرابط بنحفظه كقناة.
-      if (sourceUrl.isEmpty) {
-        setState(() {
-          _loading = false;
-          _error =
-              'ده محتوى بث M3U8 لقناة واحدة، مش قائمة. حط رابط الـ .m3u8 نفسه في خانة الرابط فوق وهيتحفظ كقناة باسمها.';
-        });
-        return;
-      }
-      text = singleM3u8AsM3u(sourceUrl, _name.text.trim());
-      source = 'رابط M3U8 📡';
-    }
-    final parsed = parseM3uFull(text, baseUrl: baseUrl);
-    final channels = parsed.channels;
-    if (channels.isEmpty) {
-      setState(() {
-        _loading = false;
-        _error =
-            'ما لقيناش قنوات في المحتوى ده. اتأكد إنه ملف M3U فيه سطر #EXTINF وبعده رابط القناة، أو حط رابط .m3u8 في خانة الرابط.';
-      });
-      return;
-    }
-    final hasRelative = text.split(RegExp(r'\r?\n')).any((l) {
-      final t = l.trim();
-      return t.isNotEmpty && !t.startsWith('#') && !t.contains('://');
-    });
+  void _onProgress(int bytes, int channels) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    if (now.difference(_lastProgressAt).inMilliseconds < 250) return;
+    _lastProgressAt = now;
+    final mb = bytes > 0
+        ? ' • ${(bytes / (1024 * 1024)).toStringAsFixed(1)} ميجا وصلت'
+        : '';
+    setState(() => _progress = 'بيجيب القائمة… لقينا $channels قناة$mb');
+  }
+
+  void _popResult(M3uFetchResult fetched, String sourceUrl) {
+    if (!mounted) return;
     Navigator.of(context).pop(
       M3uImportResult(
-        channels: channels,
-        rawText: hasRelative && baseUrl.isNotEmpty
-            ? channelsToM3u(channels, parsed.epgUrl)
-            : text,
-        source: source,
-        epgUrl: parsed.epgUrl,
+        count: fetched.count,
+        tempPath: fetched.tempPath,
+        source: fetched.source,
+        epgUrl: fetched.epgUrl,
         sourceUrl: sourceUrl,
         name: _name.text.trim(),
       ),
     );
+  }
+
+  Future<void> _finishText(String text, String source) async {
+    if (isHlsStreamText(text)) {
+      // محتوى بث M3U8 ملصوق/من ملف: من غير الرابط الأصلي مش هيشتغل،
+      // لأن روابط الجودات جواه نسبية.
+      setState(() {
+        _loading = false;
+        _progress = null;
+        _error =
+            'ده محتوى بث M3U8 لقناة واحدة، مش قائمة. حط رابط الـ .m3u8 نفسه في خانة الرابط فوق وهيتحفظ كقناة باسمها.';
+      });
+      return;
+    }
+    try {
+      final fetched = await parseM3uLinesToTemp(
+        Stream<String>.fromIterable(const LineSplitter().convert(text)),
+        source: source,
+        onProgress: _onProgress,
+      );
+      _popResult(fetched, '');
+    } on PlaylistFetchException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _progress = null;
+        _error = e.message;
+      });
+    }
   }
 
   Future<void> _importFromUrl([String? given]) async {
@@ -3147,22 +3403,27 @@ class _M3uImportPageState extends State<M3uImportPage> {
     setState(() {
       _loading = true;
       _error = null;
+      _progress = 'بيتصل بالسيرفر…';
     });
     try {
-      final (text, source) = await fetchM3uFromUrl(urlText,
-          preferredName: _name.text.trim());
-      if (!mounted) return;
-      _finish(text, source, sourceUrl: urlText, baseUrl: urlText);
+      final fetched = await fetchM3uFromUrl(
+        urlText,
+        preferredName: _name.text.trim(),
+        onProgress: _onProgress,
+      );
+      _popResult(fetched, urlText);
     } on PlaylistFetchException catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _progress = null;
         _error = e.message;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _progress = null;
         _error =
             'ما قدرناش نجيب القائمة من الرابط ده. اتأكد إن الرابط شغال وإن النت واصل، أو الصق محتوى الملف تحت.';
       });
@@ -3184,8 +3445,9 @@ class _M3uImportPageState extends State<M3uImportPage> {
     setState(() {
       _loading = true;
       _error = null;
+      _progress = 'بيحلل القائمة…';
     });
-    _finish(text, 'ملف ملصوق');
+    _finishText(text, 'ملف ملصوق');
   }
 
   Future<void> _importFromFile() async {
@@ -3193,29 +3455,63 @@ class _M3uImportPageState extends State<M3uImportPage> {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: const ['m3u', 'm3u8', 'txt'],
-        withData: true,
+        // من غير تحميل الملف كله في الذاكرة: بنقراه Streaming.
+        withData: false,
       );
       final file = result?.files.single;
       if (file == null) return;
       setState(() {
         _loading = true;
         _error = null;
+        _progress = 'بيقرا الملف…';
       });
-      String text;
-      if (file.bytes != null) {
-        text = utf8.decode(file.bytes!, allowMalformed: true);
-      } else if (file.path != null) {
-        text = utf8.decode(await File(file.path!).readAsBytes(),
-            allowMalformed: true);
+      final M3uFetchResult fetched;
+      if (file.path != null) {
+        var bytes = 0;
+        final lines = File(file.path!)
+            .openRead()
+            .map((chunk) {
+              bytes += chunk.length;
+              return chunk;
+            })
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter());
+        fetched = await parseM3uLinesToTemp(
+          lines,
+          source: 'ملف ${file.name}',
+          onProgress: _onProgress,
+          bytesSoFar: () => bytes,
+        );
+      } else if (file.bytes != null) {
+        final text = utf8.decode(file.bytes!, allowMalformed: true);
+        await _finishText(text, 'ملف ${file.name}');
+        return;
       } else {
         throw const FormatException('no file data');
       }
+      if (fetched.isHlsStream) {
+        if (!mounted) return;
+        setState(() {
+          _loading = false;
+          _progress = null;
+          _error =
+              'ده ملف بث M3U8 لقناة واحدة، مش قائمة. حط رابط الـ .m3u8 نفسه في خانة الرابط فوق وهيتحفظ كقناة باسمها.';
+        });
+        return;
+      }
+      _popResult(fetched, '');
+    } on PlaylistFetchException catch (e) {
       if (!mounted) return;
-      _finish(text, 'ملف ${file.name}');
+      setState(() {
+        _loading = false;
+        _progress = null;
+        _error = e.message;
+      });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _progress = null;
         _error = 'ما قدرناش نقرا الملف ده. اتأكد إنه ملف M3U وحاول تاني.';
       });
     }
@@ -3242,8 +3538,6 @@ class _M3uImportPageState extends State<M3uImportPage> {
     );
     if (ok == true && mounted) {
       Navigator.of(context).pop(const M3uImportResult(
-        channels: <Channel>[],
-        rawText: '',
         source: '',
         delete: true,
       ));
@@ -3310,6 +3604,18 @@ class _M3uImportPageState extends State<M3uImportPage> {
                 padding: const EdgeInsets.all(12),
                 child: Text(_error!),
               ),
+            ),
+          ],
+          if (_loading) ...[
+            const SizedBox(height: 16),
+            const LinearProgressIndicator(
+              color: Color(0xFF22C55E),
+              backgroundColor: Color(0xFF16213A),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _progress ?? 'بيجيب القائمة…',
+              style: const TextStyle(color: Colors.white70),
             ),
           ],
           const SizedBox(height: 20),
@@ -3477,12 +3783,13 @@ class _M3uListsPageState extends State<M3uListsPage> {
       name: result.name.isNotEmpty
           ? result.name
           : (existing?.name ?? 'قائمتي ${_lists.length + 1}'),
-      text: result.rawText,
       source: result.source,
       atMs: now,
       epgUrl: result.epgUrl,
       sourceUrl: result.sourceUrl,
-      count: result.channels.length,
+      count: result.count,
+      fileName: existing?.fileName ?? '',
+      pendingTempPath: result.tempPath,
     );
     final lists = <M3uListEntry>[
       for (final e in _lists)
@@ -3500,7 +3807,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
           content: Text(
-              'اتحفظت ${entry.name} ✅ ${result.channels.length} قناة/محتوى')),
+              'اتحفظت ${entry.name} ✅ ${result.count} قناة/محتوى')),
     );
   }
 
@@ -3528,10 +3835,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
     if (name == null || name.isEmpty || !mounted) return;
     final lists = _lists
         .map((e) => e.id == entry.id
-            ? M3uListEntry(
-                id: e.id, name: name, text: e.text, source: e.source,
-                atMs: e.atMs, epgUrl: e.epgUrl, sourceUrl: e.sourceUrl,
-                count: e.count)
+            ? e.copyWith(name: name)
             : e)
         .toList();
     await saveM3uLists(lists, _activeId);
@@ -3922,32 +4226,65 @@ Future<void> saveXtreamAccounts(
 class M3uListEntry {
   final String id;
   final String name;
+  // نص قديم (قبل الحفظ في ملفات): بيترحّل لملف مضغوط أول حفظ
+  // ومش بيتحفظ في SharedPreferences تاني.
   final String text;
   final String source;
   final int atMs;
   final String epgUrl;
   final String sourceUrl;
   final int count;
+  // اسم ملف القائمة المضغوط على الجهاز (من غير مسار).
+  final String fileName;
+  // ملف مؤقت لسه هيتنقل لمكان الحفظ الدائم عند saveM3uLists.
+  final String pendingTempPath;
   const M3uListEntry({
     required this.id,
     required this.name,
-    required this.text,
+    this.text = '',
     required this.source,
     required this.atMs,
     this.epgUrl = '',
     this.sourceUrl = '',
     this.count = 0,
+    this.fileName = '',
+    this.pendingTempPath = '',
   });
-  int get channelCount => count > 0 ? count : parseM3u(text).length;
+  int get channelCount =>
+      count > 0 ? count : (text.isEmpty ? 0 : parseM3u(text).length);
+  M3uListEntry copyWith({
+    String? name,
+    String? text,
+    String? source,
+    int? atMs,
+    String? epgUrl,
+    String? sourceUrl,
+    int? count,
+    String? fileName,
+    String? pendingTempPath,
+  }) =>
+      M3uListEntry(
+        id: id,
+        name: name ?? this.name,
+        text: text ?? this.text,
+        source: source ?? this.source,
+        atMs: atMs ?? this.atMs,
+        epgUrl: epgUrl ?? this.epgUrl,
+        sourceUrl: sourceUrl ?? this.sourceUrl,
+        count: count ?? this.count,
+        fileName: fileName ?? this.fileName,
+        pendingTempPath: pendingTempPath ?? this.pendingTempPath,
+      );
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'id': id, 'name': name, 'text': text, 'source': source,
+        'id': id, 'name': name, 'source': source,
         'atMs': atMs, 'epgUrl': epgUrl, 'sourceUrl': sourceUrl,
-        'count': channelCount,
+        'count': channelCount, 'fileName': fileName,
       };
   static M3uListEntry? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final text = (raw['text'] ?? '').toString();
-    if (text.isEmpty) return null;
+    final fileName = (raw['fileName'] ?? '').toString();
+    if (text.isEmpty && fileName.isEmpty) return null;
     return M3uListEntry(
       id: (raw['id'] ?? _newEntryId()).toString(),
       name: (raw['name'] ?? 'قائمتي').toString(),
@@ -3957,11 +4294,62 @@ class M3uListEntry {
       epgUrl: (raw['epgUrl'] ?? '').toString(),
       sourceUrl: (raw['sourceUrl'] ?? '').toString(),
       count: (raw['count'] as num?)?.toInt() ?? 0,
+      fileName: fileName,
     );
   }
 }
 
-/// كل قوائم M3U المحفوظة بأسمائها. القائمة القديمة الوحيدة بتترحّل
+/// مجلد ملفات قوائم M3U المضغوطة على الجهاز.
+Future<Directory> _m3uDir() async {
+  final docs = await getApplicationDocumentsDirectory();
+  final dir = Directory('${docs.path}/smakovic_tv_m3u');
+  if (!await dir.exists()) await dir.create(recursive: true);
+  return dir;
+}
+
+Future<File> _m3uEntryFile(M3uListEntry entry) async {
+  final dir = await _m3uDir();
+  final safe = entry.fileName.split('/').last.split('\\').last;
+  return File('${dir.path}/$safe');
+}
+
+final Map<String, Future<List<Channel>>> _m3uChannelsCache =
+    <String, Future<List<Channel>>>{};
+
+/// قنوات قائمة محفوظة: بتتقرأ Streaming من الملف المضغوط سطر بسطر
+/// من غير تهنيج، وبتتخزن في الذاكرة طول الجلسة.
+Future<List<Channel>> loadM3uChannels(
+  M3uListEntry entry, {
+  M3uProgressCallback? onProgress,
+}) {
+  final key = '${entry.id}|${entry.atMs}|${entry.fileName}';
+  return _m3uChannelsCache.putIfAbsent(key, () async {
+    if (entry.text.isNotEmpty) return parseM3u(entry.text);
+    if (entry.fileName.isEmpty) return <Channel>[];
+    final file = await _m3uEntryFile(entry);
+    if (!await file.exists()) return <Channel>[];
+    final parser = M3uStreamParser();
+    var lineNo = 0;
+    final lines = file
+        .openRead()
+        .transform(gzip.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter());
+    await for (final line in lines) {
+      lineNo++;
+      parser.addLine(line);
+      if (lineNo % 5000 == 0) {
+        onProgress?.call(0, parser.count);
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+    onProgress?.call(0, parser.count);
+    return parser.channels;
+  });
+}
+
+/// كل قوائم M3U المحفوظة بأسمائها (بيانات وصفية بس؛ المحتوى في
+/// ملفات مضغوطة). القوائم القديمة المحفوظة كنص بتترحّل لملفات
 /// تلقائيًا أول مرة من غير ما المستخدم يعيد إدخالها.
 Future<List<M3uListEntry>> loadM3uLists() async {
   final prefs = await SharedPreferences.getInstance();
@@ -3970,10 +4358,15 @@ Future<List<M3uListEntry>> loadM3uLists() async {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is List) {
-        return decoded
+        final lists = decoded
             .map(M3uListEntry.fromJson)
             .whereType<M3uListEntry>()
             .toList();
+        if (lists.any((e) => e.text.isNotEmpty)) {
+          // ترحيل النصوص القديمة لملفات مضغوطة.
+          return saveM3uLists(lists, await activeM3uListId());
+        }
+        return lists;
       }
     } catch (_) {}
   }
@@ -3989,8 +4382,7 @@ Future<List<M3uListEntry>> loadM3uLists() async {
     sourceUrl: prefs.getString(_kUserM3uUrlKey) ?? '',
     count: parseM3u(text).length,
   );
-  await saveM3uLists(<M3uListEntry>[migrated], migrated.id);
-  return <M3uListEntry>[migrated];
+  return saveM3uLists(<M3uListEntry>[migrated], migrated.id);
 }
 
 Future<String?> activeM3uListId() async {
@@ -4008,22 +4400,94 @@ Future<M3uListEntry?> activeM3uList() async {
   return lists.first;
 }
 
-Future<void> saveM3uLists(List<M3uListEntry> lists, String? activeId) async {
+Future<void> _writeTextGzip(File file, String text) async {
+  final fileSink = file.openWrite();
+  final gzipSink = gzip.encoder.startChunkedConversion(fileSink);
+  final buf = StringBuffer();
+  for (final line in const LineSplitter().convert(text)) {
+    buf.writeln(line);
+    if (buf.length >= 65536) {
+      gzipSink.add(utf8.encode(buf.toString()));
+      buf.clear();
+    }
+  }
+  if (buf.isNotEmpty) gzipSink.add(utf8.encode(buf.toString()));
+  gzipSink.close();
+  await fileSink.flush();
+  await fileSink.close();
+}
+
+/// حفظ القوائم: المحتوى في ملفات مضغوطة على الجهاز والبيانات
+/// الوصفية بس في SharedPreferences. حذف قائمة بيمسح ملفها.
+/// بترجع القوائم بعد التطبيع (من غير نصوص/ملفات مؤقتة).
+Future<List<M3uListEntry>> saveM3uLists(
+    List<M3uListEntry> lists, String? activeId) async {
   final prefs = await SharedPreferences.getInstance();
-  await prefs.setString(
-      _kM3uListsKey, jsonEncode(lists.map((e) => e.toJson()).toList()));
+  // ملفات القوائم اللي كانت محفوظة قبل كده، عشان نمسح اللي اتشال.
+  final oldFiles = <String>{};
+  try {
+    final rawOld = prefs.getString(_kM3uListsKey);
+    if (rawOld != null && rawOld.isNotEmpty) {
+      final decoded = jsonDecode(rawOld);
+      if (decoded is List) {
+        for (final e in decoded) {
+          if (e is Map && (e['fileName'] ?? '').toString().isNotEmpty) {
+            oldFiles.add(e['fileName'].toString());
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  final dir = await _m3uDir();
+  final normalized = <M3uListEntry>[];
+  for (final entry in lists) {
+    var e = entry;
+    final fileName = e.fileName.isNotEmpty ? e.fileName : '${e.id}.m3u.gz';
+    final dest = File('${dir.path}/$fileName');
+    if (e.pendingTempPath.isNotEmpty) {
+      final temp = File(e.pendingTempPath);
+      if (await temp.exists()) {
+        await temp.openRead().pipe(dest.openWrite());
+        try {
+          await temp.delete();
+        } catch (_) {}
+      }
+      e = e.copyWith(text: '', fileName: fileName, pendingTempPath: '');
+    } else if (e.text.isNotEmpty) {
+      await _writeTextGzip(dest, e.text);
+      e = e.copyWith(text: '', fileName: fileName);
+    } else {
+      e = e.copyWith(fileName: fileName);
+    }
+    normalized.add(e);
+  }
+
+  await prefs.setString(_kM3uListsKey,
+      jsonEncode(normalized.map((e) => e.toJson()).toList()));
   M3uListEntry? active;
-  for (final e in lists) {
+  for (final e in normalized) {
     if (e.id == activeId) active = e;
   }
-  active ??= lists.isEmpty ? null : lists.first;
+  active ??= normalized.isEmpty ? null : normalized.first;
   if (active == null) {
     await prefs.remove(_kM3uActiveListKey);
   } else {
     await prefs.setString(_kM3uActiveListKey, active.id);
   }
-  // النص الكبير بقى في القوائم المتعددة بس، عشان ما يتخزنش مرتين.
+  // النص الكبير بقى في ملفات مضغوطة بس.
   await prefs.remove(_kUserM3uKey);
+
+  // مسح ملفات القوائم المحذوفة/المستبدلة.
+  final referenced = normalized.map((e) => e.fileName).toSet();
+  for (final name in oldFiles.difference(referenced)) {
+    try {
+      final f = File('${dir.path}/${name.split('/').last}');
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
+  _m3uChannelsCache.clear();
+  return normalized;
 }
 
 class XtreamCategory {
@@ -4136,9 +4600,10 @@ Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
     String type) async {
   try {
     final active = await activeM3uList();
-    final text = active?.text ?? '';
-    if (text.isEmpty) return (<XtreamCategory>[], <XtreamItem>[]);
-    final channels = parseM3u(text).where((c) => c.kind == type).toList();
+    if (active == null) return (<XtreamCategory>[], <XtreamItem>[]);
+    final channels = (await loadM3uChannels(active))
+        .where((c) => c.kind == type)
+        .toList();
     final cats = <String, XtreamCategory>{};
     final items = <XtreamItem>[];
     for (final c in channels) {
@@ -4245,15 +4710,11 @@ List<EpgEntry> parseXmltv(String xml, String channelId) {
     if (title.trim().isEmpty) continue;
     out.add(EpgEntry(unescape(title), parseXmlTime(start),
         parseXmlTime(stop), unescape(desc)));
-    if (out.length >= 60) break;
   }
   out.sort((a, b) =>
       (a.start ?? DateTime(2100)).compareTo(b.start ?? DateTime(2100)));
   final now = DateTime.now();
-  return out
-      .where((e) => e.end == null || e.end!.isAfter(now))
-      .take(12)
-      .toList();
+  return out.where((e) => e.end == null || e.end!.isAfter(now)).toList();
 }
 
 String _maybeBase64(String s) {
@@ -4327,7 +4788,6 @@ List<Map<String, dynamic>> _parseXtreamItems(Map<String, String> args) {
       'duration': '',
       'directUrl': '',
     });
-    if (out.length >= 30000) break;
   }
   return out;
 }
@@ -4378,10 +4838,11 @@ class XtreamClient {
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
+      // مهلة خمول بس: الرد مهما كبر يكمل طول ما البيانات بتوصل.
       return await response
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 60));
+          .timeout(const Duration(seconds: 120))
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
     } finally {
       client.close(force: true);
     }
@@ -4444,7 +4905,7 @@ class XtreamClient {
 
   Future<List<EpgEntry>> shortEpg(String streamId) async {
     final body = await _getBody(_apiUri(
-        'get_short_epg', {'stream_id': streamId, 'limit': '8'}));
+        'get_short_epg', {'stream_id': streamId}));
     final decoded = jsonDecode(body);
     if (decoded is Map) return parseEpgList(decoded['epg_listings']);
     return <EpgEntry>[];
@@ -5254,7 +5715,7 @@ Future<void> _pushRecent(String profile, XtreamItem item) async {
   list.removeWhere((e) => e.favKey == item.favKey);
   list.insert(0, item);
   await _saveStoredItems(
-      _recentPrefsKey(profile), list.take(30).toList());
+      _recentPrefsKey(profile), list);
 }
 
 Future<bool> _toggleStoredFav(String profile, XtreamItem item) async {
@@ -5265,7 +5726,7 @@ Future<bool> _toggleStoredFav(String profile, XtreamItem item) async {
   } else {
     list.insert(0, item);
   }
-  await _saveStoredItems(_favPrefsKey(profile), list.take(500).toList());
+  await _saveStoredItems(_favPrefsKey(profile), list);
   return !exists;
 }
 
@@ -5546,18 +6007,19 @@ class _IptvHomeState extends State<_IptvHome> {
                   style:
                       TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final c in cats.take(40))
-                    ActionChip(
-                      label: Text(c.name),
-                      onPressed: () => widget.onOpenTab(1, c.id),
-                    ),
-                ],
+            SizedBox(
+              height: 48,
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                itemCount: cats.length,
+                itemBuilder: (context, i) => Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: ActionChip(
+                    label: Text(cats[i].name),
+                    onPressed: () => widget.onOpenTab(1, cats[i].id),
+                  ),
+                ),
               ),
             ),
           ],
@@ -5695,7 +6157,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
     if (q.isNotEmpty) {
       list = list.where((e) => e.name.toLowerCase().contains(q));
     }
-    return list.take(600).toList();
+    return list.toList();
   }
 
   void _openItem(XtreamItem item) {
@@ -5746,30 +6208,50 @@ class _CatalogSectionState extends State<_CatalogSection> {
                 if (entries.isEmpty)
                   const Text('السيرفر مش مدي دليل برامج للقناة دي.',
                       style: TextStyle(color: Colors.white60)),
-                for (final e in entries.take(6)) ...[
-                  Row(
-                    children: [
-                      Text('${_fmtClock(e.start)} - ${_fmtClock(e.end)}',
-                          style: const TextStyle(color: Colors.white54)),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          '${e.isNow ? '🔴 دلوقتي: ' : ''}${e.title}',
-                          style: TextStyle(
-                            fontWeight:
-                                e.isNow ? FontWeight.w900 : FontWeight.w500,
+                if (entries.isNotEmpty)
+                  SizedBox(
+                    height: 320,
+                    child: ListView.builder(
+                      itemCount: entries.length,
+                      itemBuilder: (context, i) {
+                        final e = entries[i];
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Text(
+                                      '${_fmtClock(e.start)} - ${_fmtClock(e.end)}',
+                                      style: const TextStyle(
+                                          color: Colors.white54)),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      '${e.isNow ? '🔴 دلوقتي: ' : ''}${e.title}',
+                                      style: TextStyle(
+                                        fontWeight: e.isNow
+                                            ? FontWeight.w900
+                                            : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (e.isNow)
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 4),
+                                  child: LinearProgressIndicator(
+                                      value: e.progress),
+                                ),
+                            ],
                           ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (e.isNow)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: LinearProgressIndicator(value: e.progress),
+                        );
+                      },
                     ),
-                  const SizedBox(height: 6),
-                ],
+                  ),
                 const SizedBox(height: 8),
                 FilledButton.icon(
                   onPressed: () {
@@ -5842,7 +6324,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
                             MaterialPageRoute(
                               builder: (_) => _EpgPage(
                                 client: widget.client,
-                                channels: visible.take(60).toList(),
+                                channels: visible,
                                 profile: widget.profile,
                               ),
                             ),
@@ -6523,9 +7005,7 @@ class _MediaSectionState extends State<_MediaSection> {
 
   Future<void> _remember(String value) async {
     final prefs = await SharedPreferences.getInstance();
-    final list = <String>[value, ..._recent.where((e) => e != value)]
-        .take(20)
-        .toList();
+    final list = <String>[value, ..._recent.where((e) => e != value)];
     await prefs.setStringList(_kMediaRecentKey, list);
     if (mounted) setState(() => _recent = list);
   }
@@ -6811,6 +7291,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _mediaRecent = 0;
   bool _loading = true;
   bool _updatingLists = false;
+  String? _updateProgress;
 
   AppSettings get _set => AppSettings.instance;
 
@@ -7188,7 +7669,10 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _updateLists() async {
     if (_updatingLists) return;
-    setState(() => _updatingLists = true);
+    setState(() {
+      _updatingLists = true;
+      _updateProgress = null;
+    });
     final done = <String>[];
     // قائمة القنوات الأصلية من channels.json.
     final client = HttpClient()
@@ -7228,29 +7712,46 @@ class _SettingsPageState extends State<SettingsPage> {
       if (e.id == _activeListId) active = e;
     }
     if (active != null && active.sourceUrl.isNotEmpty) {
+      final activeEntry = active;
       try {
-        final (text, source) = await fetchM3uFromUrl(active.sourceUrl,
-            preferredName: active.name);
-        final parsed = parseM3uFull(text);
-        final updated = M3uListEntry(
-          id: active.id,
-          name: active.name,
-          text: text,
-          source: source,
+        var lastAt = DateTime.fromMillisecondsSinceEpoch(0);
+        final fetched = await fetchM3uFromUrl(
+          activeEntry.sourceUrl,
+          preferredName: activeEntry.name,
+          onProgress: (bytes, channels) {
+            final now = DateTime.now();
+            if (!mounted ||
+                now.difference(lastAt).inMilliseconds < 250) {
+              return;
+            }
+            lastAt = now;
+            final mb = bytes > 0
+                ? ' • ${(bytes / (1024 * 1024)).toStringAsFixed(1)} ميجا'
+                : '';
+            setState(() =>
+                _updateProgress = 'بيحدّث ${activeEntry.name}… $channels قناة$mb');
+          },
+        );
+        final updated = activeEntry.copyWith(
+          text: '',
+          source: fetched.source,
           atMs: DateTime.now().millisecondsSinceEpoch,
-          epgUrl: parsed.epgUrl.isNotEmpty ? parsed.epgUrl : active.epgUrl,
-          sourceUrl: active.sourceUrl,
-          count: parsed.channels.length,
+          epgUrl: fetched.epgUrl.isNotEmpty ? fetched.epgUrl : activeEntry.epgUrl,
+          count: fetched.count,
+          pendingTempPath: fetched.tempPath,
         );
         final lists = _lists
             .map((e) => e.id == updated.id ? updated : e)
             .toList();
         await saveM3uLists(lists, _activeListId);
-        done.add('قائمة ${active.name} (${parsed.channels.length})');
+        done.add('قائمة ${activeEntry.name} (${fetched.count})');
       } catch (_) {}
     }
     if (!mounted) return;
-    setState(() => _updatingLists = false);
+    setState(() {
+      _updatingLists = false;
+      _updateProgress = null;
+    });
     await _load();
     _snack(done.isEmpty
         ? 'التحديث ما وصلش، القوائم الحالية شغالة زي ما هي'
@@ -7745,8 +8246,15 @@ class _SettingsPageState extends State<SettingsPage> {
                                   CircularProgressIndicator(strokeWidth: 2.4),
                             )
                           : const Icon(Icons.refresh),
-                      label: const Text('تحديث القوائم دلوقتي 🔄'),
+                      label: Text(_updateProgress ?? 'تحديث القوائم دلوقتي 🔄'),
                     ),
+                    if (_updatingLists) ...[
+                      const SizedBox(height: 8),
+                      const LinearProgressIndicator(
+                        color: Color(0xFF22C55E),
+                        backgroundColor: Color(0xFF0B1220),
+                      ),
+                    ],
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
                       onPressed: _clearRecent,
