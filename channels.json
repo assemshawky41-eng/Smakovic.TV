@@ -1,0 +1,403 @@
+{
+  "version": "2026-12-26.1",
+  "updatedAt": "2026-12-26",
+  "note": "Smakovic TV legal free channels. Only official free live streams. Edit this file in GitHub and the app updates automatically.",
+  "channels": [
+    {
+      "name": "ON E",
+      "category": "مصرية ومنوعات",
+      "freq": "11861 رأسي V"
+    },
+    {
+      "name": "ON Drama",
+      "category": "مصرية ومنوعات",
+      "freq": "11861 رأسي V"
+    },
+    {
+      "name": "DMC",
+      "category": "مصرية ومنوعات",
+      "freq": "12092 رأسي V"
+    },
+    {
+      "name": "DMC Drama",
+      "category": "مصرية ومنوعات",
+      "freq": "12092 رأسي V"
+    },
+    {
+      "name": "CBC",
+      "category": "مصرية ومنوعات",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "CBC Drama",
+      "category": "مصرية ومنوعات",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "CBC سفرة",
+      "category": "مصرية ومنوعات",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "الحياة",
+      "category": "مصرية ومنوعات",
+      "freq": "12206 رأسي V"
+    },
+    {
+      "name": "الحياة دراما",
+      "category": "مصرية ومنوعات",
+      "freq": "12206 رأسي V"
+    },
+    {
+      "name": "النهار",
+      "category": "مصرية ومنوعات",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "النهار دراما",
+      "category": "مصرية ومنوعات",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "صدى البلد",
+      "category": "مصرية ومنوعات",
+      "freq": "11823 رأسي V"
+    },
+    {
+      "name": "MBC مصر 1",
+      "category": "مصرية ومنوعات",
+      "freq": "11470 رأسي V"
+    },
+    {
+      "name": "MBC مصر 2",
+      "category": "مصرية ومنوعات",
+      "freq": "12015 رأسي V"
+    },
+    {
+      "name": "القاهرة والناس 1",
+      "category": "مصرية ومنوعات",
+      "freq": "11765 أفقي H"
+    },
+    {
+      "name": "القاهرة والناس 2",
+      "category": "مصرية ومنوعات",
+      "freq": "11765 أفقي H"
+    },
+    {
+      "name": "الأولى المصرية",
+      "category": "مصرية ومنوعات",
+      "freq": "11765 أفقي H"
+    },
+    {
+      "name": "الثانية المصرية",
+      "category": "مصرية ومنوعات",
+      "freq": "11765 أفقي H"
+    },
+    {
+      "name": "الفضائية المصرية",
+      "category": "مصرية ومنوعات",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "ماسبيرو زمان",
+      "category": "مصرية ومنوعات",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل دراما",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل سينما",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل كوميدي",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل لايف",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل سبورت",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل ثقافية",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "نايل للأخبار",
+      "category": "باقات نايل",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "روتانا سينما",
+      "category": "أفلام ومسلسلات",
+      "freq": "12226 أفقي H"
+    },
+    {
+      "name": "روتانا كلاسيك",
+      "category": "أفلام ومسلسلات",
+      "freq": "11296 أفقي H"
+    },
+    {
+      "name": "روتانا كوميدي",
+      "category": "أفلام ومسلسلات",
+      "freq": "12226 أفقي H"
+    },
+    {
+      "name": "روتانا دراما",
+      "category": "أفلام ومسلسلات",
+      "freq": "12226 أفقي H"
+    },
+    {
+      "name": "روتانا موسيقى",
+      "category": "أفلام ومسلسلات",
+      "freq": "11296 أفقي H"
+    },
+    {
+      "name": "زي ألوان Zee Alwan",
+      "category": "أفلام ومسلسلات",
+      "freq": "11277 رأسي V"
+    },
+    {
+      "name": "زي أفلام Zee Aflam",
+      "category": "أفلام ومسلسلات",
+      "freq": "11678 رأسي V"
+    },
+    {
+      "name": "ميلودي أفلام",
+      "category": "أفلام ومسلسلات",
+      "freq": "10853 أفقي H"
+    },
+    {
+      "name": "MBC 1",
+      "category": "MBC وأجنبي",
+      "freq": "11470 رأسي V"
+    },
+    {
+      "name": "MBC 2",
+      "category": "MBC وأجنبي",
+      "freq": "11559 رأسي V"
+    },
+    {
+      "name": "MBC 3",
+      "category": "MBC وأجنبي",
+      "freq": "11470 رأسي V"
+    },
+    {
+      "name": "MBC 4",
+      "category": "MBC وأجنبي",
+      "freq": "11559 رأسي V"
+    },
+    {
+      "name": "MBC Action",
+      "category": "MBC وأجنبي",
+      "freq": "11470 رأسي V"
+    },
+    {
+      "name": "MBC Max",
+      "category": "MBC وأجنبي",
+      "freq": "11559 رأسي V"
+    },
+    {
+      "name": "MBC Drama",
+      "category": "MBC وأجنبي",
+      "freq": "11470 رأسي V"
+    },
+    {
+      "name": "MBC Bollywood",
+      "category": "MBC وأجنبي",
+      "freq": "11559 رأسي V"
+    },
+    {
+      "name": "Dubai One دبي ون",
+      "category": "MBC وأجنبي",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "Mix ميكس",
+      "category": "MBC وأجنبي",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "Mix One",
+      "category": "MBC وأجنبي",
+      "freq": "11938 رأسي V"
+    },
+    {
+      "name": "Mix Hollywood",
+      "category": "MBC وأجنبي",
+      "freq": "11843 أفقي H"
+    },
+    {
+      "name": "ON Time Sports 1",
+      "category": "رياضة",
+      "freq": "11861 رأسي V"
+    },
+    {
+      "name": "ON Time Sports 2",
+      "category": "رياضة",
+      "freq": "11861 رأسي V"
+    },
+    {
+      "name": "الأهلي",
+      "category": "رياضة",
+      "freq": "11747 رأسي V"
+    },
+    {
+      "name": "الزمالك",
+      "category": "رياضة",
+      "freq": "11382 أفقي H"
+    },
+    {
+      "name": "أبوظبي الرياضية 1",
+      "category": "رياضة",
+      "freq": "11411 أفقي H"
+    },
+    {
+      "name": "أبوظبي الرياضية 2",
+      "category": "رياضة",
+      "freq": "11411 أفقي H"
+    },
+    {
+      "name": "دبي الرياضية 1",
+      "category": "رياضة",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "دبي الرياضية 2",
+      "category": "رياضة",
+      "freq": "12322 رأسي V"
+    },
+    {
+      "name": "الكأس 1",
+      "category": "رياضة",
+      "freq": "11919 أفقي H"
+    },
+    {
+      "name": "الكأس 2",
+      "category": "رياضة",
+      "freq": "11919 أفقي H"
+    },
+    {
+      "name": "الكأس 3",
+      "category": "رياضة",
+      "freq": "11919 أفقي H"
+    },
+    {
+      "name": "الكأس 4",
+      "category": "رياضة",
+      "freq": "11919 أفقي H"
+    },
+    {
+      "name": "القاهرة الإخبارية",
+      "category": "أخبار ووثائقي",
+      "freq": "11747 رأسي V"
+    },
+    {
+      "name": "إكسترا نيوز",
+      "category": "أخبار ووثائقي",
+      "freq": "12092 رأسي V"
+    },
+    {
+      "name": "الوثائقية",
+      "category": "أخبار ووثائقي",
+      "freq": "11747 رأسي V"
+    },
+    {
+      "name": "العربية",
+      "category": "أخبار ووثائقي",
+      "freq": "11747 رأسي V",
+      "stream": "https://live.alarabiya.net/alarabiapublish/alarabiya.smil/playlist.m3u8"
+    },
+    {
+      "name": "العربية الحدث",
+      "category": "أخبار ووثائقي",
+      "freq": "11747 رأسي V",
+      "stream": "https://live.alarabiya.net/alarabiapublish/alhadath.smil/playlist.m3u8"
+    },
+    {
+      "name": "سكاي نيوز عربية",
+      "category": "أخبار ووثائقي",
+      "freq": "11977 رأسي V",
+      "stream": "https://stream.skynewsarabia.com/hls/sna.m3u8"
+    },
+    {
+      "name": "الجزيرة",
+      "category": "أخبار ووثائقي",
+      "freq": "10971 رأسي V",
+      "stream": "https://live-hls-apps-aja-fa.getaj.net/AJA/01.m3u8"
+    },
+    {
+      "name": "ناشيونال جيوغرافيك أبوظبي",
+      "category": "أخبار ووثائقي",
+      "freq": "11411 أفقي H"
+    },
+    {
+      "name": "Cartoon Network بالعربية",
+      "category": "أطفال وكرتون",
+      "freq": "11277 رأسي V"
+    },
+    {
+      "name": "سبيستون Spacetoon",
+      "category": "أطفال وكرتون",
+      "freq": "11785 رأسي V"
+    },
+    {
+      "name": "طيور الجنة",
+      "category": "أطفال وكرتون",
+      "freq": "11277 رأسي V"
+    },
+    {
+      "name": "كراميش",
+      "category": "أطفال وكرتون",
+      "freq": "11430 رأسي V"
+    },
+    {
+      "name": "وناسة بيبي",
+      "category": "أطفال وكرتون",
+      "freq": "11430 رأسي V"
+    },
+    {
+      "name": "ماجد للأطفال",
+      "category": "أطفال وكرتون",
+      "freq": "11411 أفقي H"
+    },
+    {
+      "name": "القرآن الكريم السعودية",
+      "category": "دينية وقرآن",
+      "freq": "12149 أفقي H",
+      "stream": "https://live.kwikmotion.com/sbaquranlive/quranpublish/quran.smil/playlist.m3u8"
+    },
+    {
+      "name": "السنة النبوية",
+      "category": "دينية وقرآن",
+      "freq": "12149 أفقي H",
+      "stream": "https://live.kwikmotion.com/sbasunnahlive/sunnahpublish/sunnah.smil/playlist.m3u8"
+    },
+    {
+      "name": "مصر قرآن كريم",
+      "category": "دينية وقرآن",
+      "freq": "10853 أفقي H"
+    },
+    {
+      "name": "اقرأ",
+      "category": "دينية وقرآن",
+      "freq": "12034 أفقي H"
+    },
+    {
+      "name": "الرسالة",
+      "category": "دينية وقرآن",
+      "freq": "11296 أفقي H"
+    }
+  ]
+}
