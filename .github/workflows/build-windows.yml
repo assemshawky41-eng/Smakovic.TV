@@ -1,0 +1,111 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: 'stable'
+
+      - name: Check required files
+        shell: pwsh
+        run: |
+          if (-not (Test-Path lib/main.dart)) { Write-Error "Missing lib/main.dart"; exit 1 }
+          if (-not (Test-Path pubspec.yaml)) { Write-Error "Missing pubspec.yaml"; exit 1 }
+          if (-not (Test-Path assets/logo.png)) { Write-Error "Missing assets/logo.png"; exit 1 }
+
+      - name: Generate Windows scaffolding
+        shell: pwsh
+        run: |
+          $keep = Join-Path $env:RUNNER_TEMP "keep"
+          New-Item -ItemType Directory -Force -Path "$keep/lib", "$keep/assets" | Out-Null
+          Copy-Item lib/main.dart "$keep/lib/main.dart"
+          Copy-Item pubspec.yaml "$keep/pubspec.yaml"
+          Copy-Item assets/logo.png "$keep/assets/logo.png"
+          flutter create --platforms=windows --org com.smakovic --project-name smakovic_tv --overwrite .
+          Copy-Item "$keep/lib/main.dart" lib/main.dart -Force
+          Copy-Item "$keep/pubspec.yaml" pubspec.yaml -Force
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+          Copy-Item "$keep/assets/logo.png" assets/logo.png -Force
+          if (-not (Select-String -Path lib/main.dart -Pattern "Smakovic TV" -Quiet)) { Write-Error "main.dart missing after scaffold"; exit 1 }
+          if (-not (Select-String -Path pubspec.yaml -Pattern "fvp" -Quiet)) { Write-Error "fvp missing after scaffold"; exit 1 }
+
+      - name: Patch Windows runner (name, title, icon)
+        shell: pwsh
+        run: |
+          # Executable name: SmakovicTV.exe
+          $cmake = "windows/CMakeLists.txt"
+          (Get-Content $cmake -Raw) -replace 'set\(BINARY_NAME "[^"]*"\)', 'set(BINARY_NAME "SmakovicTV")' | Set-Content $cmake -NoNewline
+          # Window title
+          $mainCpp = "windows/runner/main.cpp"
+          (Get-Content $mainCpp -Raw) -replace 'L"smakovic_tv"', 'L"Smakovic TV"' | Set-Content $mainCpp -NoNewline
+          # Version resource strings
+          $rc = "windows/runner/Runner.rc"
+          if (Test-Path $rc) {
+            $s = Get-Content $rc -Raw
+            $s = $s -replace '"CompanyName", "[^"]*"', '"CompanyName", "Smakovic"'
+            $s = $s -replace '"FileDescription", "[^"]*"', '"FileDescription", "Smakovic TV"'
+            $s = $s -replace '"InternalName", "[^"]*"', '"InternalName", "SmakovicTV"'
+            $s = $s -replace '"OriginalFilename", "[^"]*"', '"OriginalFilename", "SmakovicTV.exe"'
+            $s = $s -replace '"ProductName", "[^"]*"', '"ProductName", "Smakovic TV"'
+            Set-Content $rc $s -NoNewline
+          }
+          # App icon from the approved logo (PNG embedded in .ico)
+          python -m pip install --quiet pillow
+          python -c "from PIL import Image; im=Image.open('assets/logo.png').convert('RGBA'); im.save('windows/runner/resources/app_icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          Get-Item windows/runner/resources/app_icon.ico | Select-Object Name, Length
+
+      - name: Build Windows release
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release -v 2>&1 | Tee-Object build-windows.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Print build errors
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path build-windows.log) {
+            Select-String -Path build-windows.log -Pattern "error|Error|FAILED|Exception" | Select-Object -First 40
+          }
+
+      - name: Zip release folder
+        if: success()
+        shell: pwsh
+        run: |
+          $release = "build/windows/x64/runner/Release"
+          if (-not (Test-Path "$release/SmakovicTV.exe")) {
+            Write-Error "SmakovicTV.exe not found in $release"
+            Get-ChildItem $release -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Compress-Archive -Path "$release/*" -DestinationPath "SmakovicTV-Windows.zip" -Force
+          Get-Item SmakovicTV-Windows.zip | Select-Object Name, Length
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-windows-log
+          if-no-files-found: ignore
+          path: build-windows.log
+
+      - name: Upload Windows zip artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmakovicTV-Windows
+          path: SmakovicTV-Windows.zip
