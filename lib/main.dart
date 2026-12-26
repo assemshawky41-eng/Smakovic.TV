@@ -10,7 +10,8 @@ import 'package:video_player/video_player.dart';
 // القنوات الشغالة داخل التطبيق هي فقط اللي ليها بث رسمي مجاني مباشر (HLS)
 // منشور من القناة نفسها. باقي القنوات معروضة بترددها على نايل سات ومتعلمة
 // "غير متاحة أونلاين" لأن بثها الرسمي على منصاتها الخاصة أو الرسيفر فقط.
-// مفيش أي روابط IPTV مقرصنة في التطبيق.
+// مفيش أي روابط IPTV مقرصنة في التطبيق. المستخدم يقدر يستورد قائمة M3U
+// بتاعته هو (اشتراكه الشخصي) من «قائمتي M3U» وبتتحفظ على جهازه بس.
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -20,10 +21,15 @@ void main() {
 class Channel {
   final String name;
   final String category;
-  final String freq; // تردد نايل سات
+  final String freq; // تردد نايل سات (للقنوات الأصلية)
   final String? stream; // بث رسمي مجاني مباشر إن وجد
-  const Channel(this.name, this.category, this.freq, [this.stream]);
+  final String? logo; // شعار من قائمة المستخدم (tvg-logo)
+  final bool isUser; // من قائمة M3U الشخصية بتاعة المستخدم
+  const Channel(this.name, this.category, this.freq,
+      [this.stream, this.logo, this.isUser = false]);
   bool get playable => stream != null;
+  // مفتاح المفضلة: قنوات المستخدم بنفس الاسم ما تتلخبطش مع الأصلية.
+  String get favKey => isUser ? 'm3u|$name|${stream ?? ''}' : name;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'name': name,
@@ -50,6 +56,88 @@ class Channel {
   }
 }
 
+const String kCatMyList = 'قائمتي M3U 📂';
+const String _kUserM3uKey = 'user_m3u_text';
+const String _kUserM3uSourceKey = 'user_m3u_source';
+const String _kUserM3uAtKey = 'user_m3u_at';
+
+/// Parser لملف M3U بتاع المستخدم نفسه.
+/// بيقرأ #EXTINF مع tvg-name و tvg-logo و group-title والاسم بعد الفاصلة،
+/// والرابط في السطر اللي بعده. بيتجاهل التعليقات والأسطر الفاضية،
+/// وبيقبل http و https لروابط قائمة المستخدم الشخصية بس.
+List<Channel> parseM3u(String text) {
+  final out = <Channel>[];
+  final seen = <String>{};
+  String? pendingName;
+  String? pendingGroup;
+  String? pendingLogo;
+  final attrRe = RegExp(r'''([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')''');
+
+  for (final rawLine in text.split(RegExp(r'\r?\n'))) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#EXTINF')) {
+      final attrs = <String, String>{};
+      for (final m in attrRe.allMatches(line)) {
+        attrs[m.group(1)!.toLowerCase()] =
+            (m.group(2) ?? m.group(3) ?? '').trim();
+      }
+      // الاسم بعد أول فاصلة بره علامات التنصيص.
+      var displayName = '';
+      var inQuotes = false;
+      for (var i = 0; i < line.length; i++) {
+        final ch = line[i];
+        if (ch == '"') inQuotes = !inQuotes;
+        if (ch == ',' && !inQuotes) {
+          displayName = line.substring(i + 1).trim();
+          break;
+        }
+      }
+      pendingName = displayName.isNotEmpty
+          ? displayName
+          : (attrs['tvg-name'] ?? '').trim();
+      pendingGroup = (attrs['group-title'] ?? '').trim();
+      final logo = (attrs['tvg-logo'] ?? '').trim();
+      final logoUri = Uri.tryParse(logo);
+      pendingLogo = (logoUri != null &&
+              (logoUri.scheme == 'http' || logoUri.scheme == 'https') &&
+              logoUri.host.isNotEmpty)
+          ? logo
+          : null;
+      continue;
+    }
+    if (line.startsWith('#EXTGRP:')) {
+      pendingGroup = line.substring('#EXTGRP:'.length).trim();
+      continue;
+    }
+    if (line.startsWith('#')) continue; // تعليقات وباقي الوسوم
+    // سطر رابط القناة اللي قبلها.
+    final uri = Uri.tryParse(line);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      pendingName = null;
+      pendingGroup = null;
+      pendingLogo = null;
+      continue;
+    }
+    final name = (pendingName == null || pendingName!.isEmpty)
+        ? 'قناة بدون اسم'
+        : pendingName!;
+    final group = (pendingGroup == null || pendingGroup!.isEmpty)
+        ? 'قائمتي'
+        : pendingGroup!;
+    if (seen.add('$name|$line')) {
+      out.add(Channel(name, group, 'من قائمتك', line, pendingLogo, true));
+    }
+    pendingName = null;
+    pendingGroup = null;
+    pendingLogo = null;
+    if (out.length >= 5000) break;
+  }
+  return out;
+}
+
 // قائمة القنوات بتتحدث من ملف channels.json في ريبو البرنامج على GitHub
 // (مجاني). لو الملف مش متاح لأي سبب، البرنامج بيشتغل بآخر نسخة محفوظة
 // على الجهاز، ولو مفيش محفوظة بيشتغل بالقائمة المدمجة تحت.
@@ -74,6 +162,7 @@ const List<String> kCategories = [
   'الكل',
   'شغالة الآن ▶️',
   'المفضلة ⭐',
+  kCatMyList,
   kCatEgypt,
   kCatNile,
   kCatMovies,
@@ -229,10 +318,16 @@ class _HomePageState extends State<HomePage> {
   bool _remoteLoaded = false;
   Timer? _autoRefreshTimer;
 
+  // قنوات قائمة M3U الشخصية المستوردة (محفوظة على الجهاز).
+  List<Channel> _userChannels = <Channel>[];
+  String? _userM3uSource;
+  DateTime? _userM3uAt;
+
   @override
   void initState() {
     super.initState();
     _loadFavorites();
+    _loadUserM3u();
     _loadCachedChannels();
     // تحديث تلقائي كل ما البرنامج يفتح، وكل ٦ ساعات وهو مفتوح.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -251,13 +346,16 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  List<Channel> get _allChannels => <Channel>[..._channels, ..._userChannels];
+
   List<String> get _categories {
-    final present = _channels.map((c) => c.category).toSet();
+    final present = _allChannels.map((c) => c.category).toSet();
     final known = kCategories
         .where((c) =>
             c == 'الكل' ||
             c == 'شغالة الآن ▶️' ||
             c == 'المفضلة ⭐' ||
+            c == kCatMyList ||
             present.contains(c))
         .toList();
     final extra = present.where((c) => !known.contains(c)).toList()..sort();
@@ -408,10 +506,10 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _toggleFavorite(Channel ch) async {
     setState(() {
-      if (_favorites.contains(ch.name)) {
-        _favorites.remove(ch.name);
+      if (_favorites.contains(ch.favKey)) {
+        _favorites.remove(ch.favKey);
       } else {
-        _favorites.add(ch.name);
+        _favorites.add(ch.favKey);
       }
     });
     final prefs = await SharedPreferences.getInstance();
@@ -419,17 +517,20 @@ class _HomePageState extends State<HomePage> {
   }
 
   List<Channel> get _visible {
-    Iterable<Channel> list = _channels;
+    Iterable<Channel> list = _allChannels;
     if (_category == 'شغالة الآن ▶️') {
       list = list.where((c) => c.playable);
     } else if (_category == 'المفضلة ⭐') {
-      list = list.where((c) => _favorites.contains(c.name));
+      list = list.where((c) => _favorites.contains(c.favKey));
+    } else if (_category == kCatMyList) {
+      list = list.where((c) => c.isUser);
     } else if (_category != 'الكل') {
       list = list.where((c) => c.category == _category);
     }
     final q = _query.trim();
     if (q.isNotEmpty) {
-      list = list.where((c) => c.name.contains(q) || c.freq.contains(q));
+      list = list.where((c) =>
+          c.name.contains(q) || c.freq.contains(q) || c.category.contains(q));
     }
     final out = list.toList()
       ..sort((a, b) {
@@ -437,6 +538,81 @@ class _HomePageState extends State<HomePage> {
         return a.name.compareTo(b.name);
       });
     return out;
+  }
+
+  Future<void> _loadUserM3u() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final text = prefs.getString(_kUserM3uKey);
+      if (text == null || text.isEmpty || !mounted) return;
+      final parsed = parseM3u(text);
+      if (parsed.isEmpty) return;
+      final atMs = prefs.getInt(_kUserM3uAtKey);
+      setState(() {
+        _userChannels = parsed;
+        _userM3uSource = prefs.getString(_kUserM3uSourceKey);
+        _userM3uAt = atMs == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(atMs);
+      });
+    } catch (_) {
+      // القائمة الأصلية تفضل شغالة.
+    }
+  }
+
+  Future<void> _openMyList() async {
+    final result = await Navigator.of(context).push<M3uImportResult>(
+      MaterialPageRoute(
+        builder: (_) => M3uImportPage(
+          currentCount: _userChannels.length,
+          currentSource: _userM3uSource,
+          currentAt: _userM3uAt == null
+              ? null
+              : _formatDateTime(_userM3uAt!),
+        ),
+      ),
+    );
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (result.delete) {
+      await prefs.remove(_kUserM3uKey);
+      await prefs.remove(_kUserM3uSourceKey);
+      await prefs.remove(_kUserM3uAtKey);
+      if (!mounted) return;
+      setState(() {
+        _userChannels = <Channel>[];
+        _userM3uSource = null;
+        _userM3uAt = null;
+        if (_category == kCatMyList) _category = 'شغالة الآن ▶️';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('اتمسحت قائمتك M3U من الجهاز 🗑️')),
+      );
+      return;
+    }
+    final now = DateTime.now();
+    await prefs.setString(_kUserM3uKey, result.rawText);
+    await prefs.setString(_kUserM3uSourceKey, result.source);
+    await prefs.setInt(_kUserM3uAtKey, now.millisecondsSinceEpoch);
+    if (!mounted) return;
+    setState(() {
+      _userChannels = result.channels;
+      _userM3uSource = result.source;
+      _userM3uAt = now;
+      _category = kCatMyList;
+      _query = '';
+      _search.clear();
+    });
+    final hasExample = result.channels
+        .any((c) => (c.stream ?? '').contains('example.com'));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(hasExample
+            ? 'اتضافت ${result.channels.length} قناة ✅ بس دي روابط وهمية تجريبية (example.com) مش هتشتغل، حط روابط اشتراكك الحقيقية مكانها'
+            : 'اتضافت قائمتك ✅ ${result.channels.length} قناة'),
+        duration: const Duration(seconds: 6),
+      ),
+    );
   }
 
   void _open(Channel ch) {
@@ -497,6 +673,11 @@ class _HomePageState extends State<HomePage> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'قائمتي M3U',
+            onPressed: _openMyList,
+            icon: const Icon(Icons.folder_open),
+          ),
           IconButton(
             tooltip: 'تحديث القنوات',
             onPressed:
@@ -595,12 +776,48 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _openMyList,
+                    icon: const Icon(Icons.folder_open),
+                    label: Text(_userChannels.isEmpty
+                        ? 'قائمتي M3U 📂 ضيف قائمتك'
+                        : 'قائمتي M3U 📂 ${_userChannels.length} قناة'),
+                  ),
+                ),
+              ],
+            ),
+          ),
           Expanded(
             child: channels.isEmpty
-                ? const Center(
-                    child: Text('مفيش قنوات هنا لسه ⭐\nضيف قنواتك للمفضلة من النجمة',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: Colors.white70)),
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _category == kCatMyList
+                                ? 'لسه ما ضفتش قائمتك 📂\nدوس الزرار وحط ملف M3U بتاع اشتراكك'
+                                : 'مفيش قنوات هنا لسه ⭐\nضيف قنواتك للمفضلة من النجمة',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                          if (_category == kCatMyList) ...[
+                            const SizedBox(height: 14),
+                            FilledButton.icon(
+                              onPressed: _openMyList,
+                              icon: const Icon(Icons.folder_open),
+                              label: const Text('قائمتي M3U 📂'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.all(14),
@@ -613,7 +830,7 @@ class _HomePageState extends State<HomePage> {
                     itemCount: channels.length,
                     itemBuilder: (context, i) {
                       final ch = channels[i];
-                      final fav = _favorites.contains(ch.name);
+                      final fav = _favorites.contains(ch.favKey);
                       return Card(
                         color: const Color(0xFF16213A),
                         shape: RoundedRectangleBorder(
@@ -636,15 +853,33 @@ class _HomePageState extends State<HomePage> {
                               children: [
                                 Row(
                                   children: [
-                                    Icon(
-                                      ch.playable
-                                          ? Icons.play_circle_fill
-                                          : Icons.satellite_alt,
-                                      color: ch.playable
-                                          ? const Color(0xFF22C55E)
-                                          : Colors.white54,
-                                      size: 30,
-                                    ),
+                                    if (ch.logo != null)
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: Image.network(
+                                          ch.logo!,
+                                          width: 38,
+                                          height: 38,
+                                          fit: BoxFit.contain,
+                                          errorBuilder: (_, __, ___) => Icon(
+                                            ch.playable
+                                                ? Icons.play_circle_fill
+                                                : Icons.satellite_alt,
+                                            color: const Color(0xFF22C55E),
+                                            size: 30,
+                                          ),
+                                        ),
+                                      )
+                                    else
+                                      Icon(
+                                        ch.playable
+                                            ? Icons.play_circle_fill
+                                            : Icons.satellite_alt,
+                                        color: ch.playable
+                                            ? const Color(0xFF22C55E)
+                                            : Colors.white54,
+                                        size: 30,
+                                      ),
                                     const Spacer(),
                                     IconButton(
                                       visualDensity: VisualDensity.compact,
@@ -670,7 +905,7 @@ class _HomePageState extends State<HomePage> {
                                 Text(ch.category,
                                     style: const TextStyle(
                                         color: Colors.white60, fontSize: 12)),
-                                Text('📡 ${ch.freq}',
+                                Text(ch.isUser ? '📂 من قائمتك' : '📡 ${ch.freq}',
                                     style: const TextStyle(
                                         color: Colors.white60, fontSize: 12)),
                                 const SizedBox(height: 6),
@@ -684,9 +919,11 @@ class _HomePageState extends State<HomePage> {
                                     borderRadius: BorderRadius.circular(20),
                                   ),
                                   child: Text(
-                                    ch.playable
-                                        ? 'بث مباشر ▶️'
-                                        : 'غير متاحة أونلاين',
+                                    ch.isUser
+                                        ? 'من قائمتك ▶️'
+                                        : (ch.playable
+                                            ? 'بث مباشر ▶️'
+                                            : 'غير متاحة أونلاين'),
                                     style: const TextStyle(fontSize: 11),
                                   ),
                                 ),
@@ -752,7 +989,12 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'البث ما اشتغلش دلوقتي. ممكن يكون مقيد في بلدك أو الرابط اتغير.';
+        final streamUrl = widget.channel.stream ?? '';
+        _error = streamUrl.contains('example.com')
+            ? 'الرابط ده وهمي تجريبي (example.com) ومش رابط بث حقيقي.\nحط رابط قناتك الحقيقي من اشتراكك مكان الرابط الوهمي في ملف M3U.'
+            : (widget.channel.isUser
+                ? 'البث ما اشتغلش دلوقتي. اتأكد إن رابط القناة في قائمتك شغال وإن اشتراكك لسه ساري، وبعدين حاول تاني.'
+                : 'البث ما اشتغلش دلوقتي. ممكن يكون مقيد في بلدك أو الرابط اتغير.');
       });
     }
   }
@@ -856,7 +1098,9 @@ class _PlayerPageState extends State<PlayerPage> {
                                 style: const TextStyle(
                                     fontSize: 20, fontWeight: FontWeight.w900)),
                             Text(
-                                'بث رسمي مباشر • نايل سات ${widget.channel.freq}',
+                                widget.channel.isUser
+                                    ? 'من قائمتك M3U 📂 • ${widget.channel.category}'
+                                    : 'بث رسمي مباشر • نايل سات ${widget.channel.freq}',
                                 style: const TextStyle(color: Colors.white70)),
                           ],
                         ),
@@ -926,6 +1170,261 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+
+class M3uImportResult {
+  final List<Channel> channels;
+  final String rawText;
+  final String source;
+  final bool delete;
+  const M3uImportResult({
+    required this.channels,
+    required this.rawText,
+    required this.source,
+    this.delete = false,
+  });
+}
+
+/// صفحة «قائمتي M3U»: المستخدم يلصق ملف M3U بتاع اشتراكه أو يحط رابطه.
+/// القائمة بتتحفظ على الجهاز بس، ومفيش أي روابط جاهزة من البرنامج.
+class M3uImportPage extends StatefulWidget {
+  final int currentCount;
+  final String? currentSource;
+  final String? currentAt;
+  const M3uImportPage({
+    super.key,
+    required this.currentCount,
+    this.currentSource,
+    this.currentAt,
+  });
+  @override
+  State<M3uImportPage> createState() => _M3uImportPageState();
+}
+
+class _M3uImportPageState extends State<M3uImportPage> {
+  final TextEditingController _url = TextEditingController();
+  final TextEditingController _paste = TextEditingController();
+  bool _loading = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _paste.dispose();
+    super.dispose();
+  }
+
+  void _finish(String text, String source) {
+    final channels = parseM3u(text);
+    if (channels.isEmpty) {
+      setState(() {
+        _loading = false;
+        _error =
+            'ما لقيناش قنوات في الملف ده. اتأكد إنه ملف M3U وفيه سطر #EXTINF وبعده رابط القناة.';
+      });
+      return;
+    }
+    Navigator.of(context).pop(
+      M3uImportResult(channels: channels, rawText: text, source: source),
+    );
+  }
+
+  Future<void> _importFromUrl() async {
+    final urlText = _url.text.trim();
+    final uri = Uri.tryParse(urlText);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      setState(() => _error = 'حط رابط ملف M3U صح بيبدأ بـ http أو https');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.userAgentHeader, 'SmakovicTV/1.0');
+      final response =
+          await request.close().timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 30));
+      if (body.length > 8 * 1024 * 1024) {
+        throw const FormatException('file too large');
+      }
+      if (!mounted) return;
+      _finish(body, 'رابط M3U');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error =
+            'ما قدرناش نجيب الملف من الرابط ده. اتأكد إن الرابط شغال وإن النت واصل، أو الصق محتوى الملف تحت.';
+      });
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  void _importFromPaste() {
+    final text = _paste.text.trim();
+    if (text.isEmpty) {
+      setState(() => _error = 'الصق محتوى ملف M3U الأول');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    _finish(text, 'ملف ملصوق');
+  }
+
+  Future<void> _confirmDelete() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف قائمتك؟'),
+        content: Text(
+            'هيتمسح ${widget.currentCount} قناة من قائمتك المحفوظة على الجهاز. القنوات الأصلية مش هتتأثر.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('لأ'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('امسح'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      Navigator.of(context).pop(const M3uImportResult(
+        channels: <Channel>[],
+        rawText: '',
+        source: '',
+        delete: true,
+      ));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: const Text('قائمتي M3U 📂'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          const Text(
+            'ضيف قائمة القنوات بتاعتك انت (اشتراكك الشخصي) واشتغل بيها جوه البرنامج. القائمة بتتحفظ على جهازك بس.',
+            style: TextStyle(color: Colors.white70, height: 1.5),
+          ),
+          if (widget.currentCount > 0) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: const Color(0xFF16213A),
+              child: ListTile(
+                leading: const Icon(Icons.folder_open,
+                    color: Color(0xFF22C55E)),
+                title: Text('قائمتك الحالية: ${widget.currentCount} قناة'),
+                subtitle: Text(
+                  '${widget.currentSource ?? ''}'
+                  '${widget.currentAt == null ? '' : ' • اتضافت ${widget.currentAt}'}'
+                  '\nأي استيراد جديد هيستبدلها.',
+                ),
+                trailing: IconButton(
+                  tooltip: 'حذف قائمتي',
+                  icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                  onPressed: _loading ? null : _confirmDelete,
+                ),
+              ),
+            ),
+          ],
+          if (_error != null) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: const Color(0xFF7F1D1D),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(_error!),
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          const Text('١) رابط ملف M3U بتاع اشتراكك',
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _url,
+            keyboardType: TextInputType.url,
+            textDirection: TextDirection.ltr,
+            decoration: InputDecoration(
+              hintText: 'https://…/playlist.m3u',
+              filled: true,
+              fillColor: const Color(0xFF16213A),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            onPressed: _loading ? null : _importFromUrl,
+            icon: _loading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : const Icon(Icons.cloud_download),
+            label: const Text('هات القائمة من الرابط'),
+          ),
+          const SizedBox(height: 24),
+          const Text('٢) أو الصق محتوى ملف M3U كله هنا',
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _paste,
+            minLines: 7,
+            maxLines: 12,
+            textDirection: TextDirection.ltr,
+            decoration: InputDecoration(
+              hintText: '#EXTM3U\n#EXTINF:-1 group-title="أخبار",الجزيرة\nhttps://…',
+              filled: true,
+              fillColor: const Color(0xFF16213A),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            onPressed: _loading ? null : _importFromPaste,
+            icon: const Icon(Icons.content_paste_go),
+            label: const Text('استيراد القائمة الملصوقة ✅'),
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            'ملحوظة: الروابط الوهمية زي example.com دي أمثلة بس ومش هتشتغل. حط روابط قنواتك الحقيقية من اشتراكك مكانها.',
+            style: TextStyle(color: Colors.white54, height: 1.5),
+          ),
+        ],
       ),
     );
   }
