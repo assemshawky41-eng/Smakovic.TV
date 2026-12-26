@@ -1,0 +1,689 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_player/video_player.dart';
+
+// Smakovic TV — قنوات مجانية قانونية فقط.
+// القنوات الشغالة داخل التطبيق هي فقط اللي ليها بث رسمي مجاني مباشر (HLS)
+// منشور من القناة نفسها. باقي القنوات معروضة بترددها على نايل سات ومتعلمة
+// "غير متاحة أونلاين" لأن بثها الرسمي على منصاتها الخاصة أو الرسيفر فقط.
+// مفيش أي روابط IPTV مقرصنة في التطبيق.
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const SmakovicTvApp());
+}
+
+class Channel {
+  final String name;
+  final String category;
+  final String freq; // تردد نايل سات
+  final String? stream; // بث رسمي مجاني مباشر إن وجد
+  const Channel(this.name, this.category, this.freq, [this.stream]);
+  bool get playable => stream != null;
+}
+
+const String kCatEgypt = 'مصرية ومنوعات';
+const String kCatNile = 'باقات نايل';
+const String kCatMovies = 'أفلام ومسلسلات';
+const String kCatMbc = 'MBC وأجنبي';
+const String kCatSports = 'رياضة';
+const String kCatNews = 'أخبار ووثائقي';
+const String kCatKids = 'أطفال وكرتون';
+const String kCatReligion = 'دينية وقرآن';
+
+const List<String> kCategories = [
+  'الكل',
+  'شغالة الآن ▶️',
+  'المفضلة ⭐',
+  kCatEgypt,
+  kCatNile,
+  kCatMovies,
+  kCatMbc,
+  kCatSports,
+  kCatNews,
+  kCatKids,
+  kCatReligion,
+];
+
+// روابط البث الرسمية المجانية المتحقق منها (HLS من القناة نفسها)
+const String _sJazeera = 'https://live-hls-apps-aja-fa.getaj.net/AJA/01.m3u8';
+const String _sSky = 'https://stream.skynewsarabia.com/hls/sna.m3u8';
+const String _sArabiya =
+    'https://live.alarabiya.net/alarabiapublish/alarabiya.smil/playlist.m3u8';
+const String _sHadath =
+    'https://live.alarabiya.net/alarabiapublish/alhadath.smil/playlist.m3u8';
+const String _sQuran =
+    'https://live.kwikmotion.com/sbaquranlive/quranpublish/quran.smil/playlist.m3u8';
+const String _sSunnah =
+    'https://live.kwikmotion.com/sbasunnahlive/sunnahpublish/sunnah.smil/playlist.m3u8';
+
+const List<Channel> kChannels = [
+  // 1) مصرية عامة ومنوعات
+  Channel('ON E', kCatEgypt, '11861 رأسي V'),
+  Channel('ON Drama', kCatEgypt, '11861 رأسي V'),
+  Channel('DMC', kCatEgypt, '12092 رأسي V'),
+  Channel('DMC Drama', kCatEgypt, '12092 رأسي V'),
+  Channel('CBC', kCatEgypt, '11785 رأسي V'),
+  Channel('CBC Drama', kCatEgypt, '11785 رأسي V'),
+  Channel('CBC سفرة', kCatEgypt, '11785 رأسي V'),
+  Channel('الحياة', kCatEgypt, '12206 رأسي V'),
+  Channel('الحياة دراما', kCatEgypt, '12206 رأسي V'),
+  Channel('النهار', kCatEgypt, '11785 رأسي V'),
+  Channel('النهار دراما', kCatEgypt, '11785 رأسي V'),
+  Channel('صدى البلد', kCatEgypt, '11823 رأسي V'),
+  Channel('MBC مصر 1', kCatEgypt, '11470 رأسي V'),
+  Channel('MBC مصر 2', kCatEgypt, '12015 رأسي V'),
+  Channel('القاهرة والناس 1', kCatEgypt, '11765 أفقي H'),
+  Channel('القاهرة والناس 2', kCatEgypt, '11765 أفقي H'),
+  Channel('الأولى المصرية', kCatEgypt, '11765 أفقي H'),
+  Channel('الثانية المصرية', kCatEgypt, '11765 أفقي H'),
+  Channel('الفضائية المصرية', kCatEgypt, '11843 أفقي H'),
+  Channel('ماسبيرو زمان', kCatEgypt, '11843 أفقي H'),
+  // 2) باقات نايل
+  Channel('نايل دراما', kCatNile, '11843 أفقي H'),
+  Channel('نايل سينما', kCatNile, '11843 أفقي H'),
+  Channel('نايل كوميدي', kCatNile, '11843 أفقي H'),
+  Channel('نايل لايف', kCatNile, '11843 أفقي H'),
+  Channel('نايل سبورت', kCatNile, '11843 أفقي H'),
+  Channel('نايل ثقافية', kCatNile, '11843 أفقي H'),
+  Channel('نايل للأخبار', kCatNile, '11843 أفقي H'),
+  // 3) أفلام ومسلسلات
+  Channel('روتانا سينما', kCatMovies, '12226 أفقي H'),
+  Channel('روتانا كلاسيك', kCatMovies, '11296 أفقي H'),
+  Channel('روتانا كوميدي', kCatMovies, '12226 أفقي H'),
+  Channel('روتانا دراما', kCatMovies, '12226 أفقي H'),
+  Channel('روتانا موسيقى', kCatMovies, '11296 أفقي H'),
+  Channel('زي ألوان Zee Alwan', kCatMovies, '11277 رأسي V'),
+  Channel('زي أفلام Zee Aflam', kCatMovies, '11678 رأسي V'),
+  Channel('ميلودي أفلام', kCatMovies, '10853 أفقي H'),
+  // 4) MBC وأجنبي
+  Channel('MBC 1', kCatMbc, '11470 رأسي V'),
+  Channel('MBC 2', kCatMbc, '11559 رأسي V'),
+  Channel('MBC 3', kCatMbc, '11470 رأسي V'),
+  Channel('MBC 4', kCatMbc, '11559 رأسي V'),
+  Channel('MBC Action', kCatMbc, '11470 رأسي V'),
+  Channel('MBC Max', kCatMbc, '11559 رأسي V'),
+  Channel('MBC Drama', kCatMbc, '11470 رأسي V'),
+  Channel('MBC Bollywood', kCatMbc, '11559 رأسي V'),
+  Channel('Dubai One دبي ون', kCatMbc, '11785 رأسي V'),
+  Channel('Mix ميكس', kCatMbc, '11843 أفقي H'),
+  Channel('Mix One', kCatMbc, '11938 رأسي V'),
+  Channel('Mix Hollywood', kCatMbc, '11843 أفقي H'),
+  // 5) رياضة
+  Channel('ON Time Sports 1', kCatSports, '11861 رأسي V'),
+  Channel('ON Time Sports 2', kCatSports, '11861 رأسي V'),
+  Channel('الأهلي', kCatSports, '11747 رأسي V'),
+  Channel('الزمالك', kCatSports, '11382 أفقي H'),
+  Channel('أبوظبي الرياضية 1', kCatSports, '11411 أفقي H'),
+  Channel('أبوظبي الرياضية 2', kCatSports, '11411 أفقي H'),
+  Channel('دبي الرياضية 1', kCatSports, '11785 رأسي V'),
+  Channel('دبي الرياضية 2', kCatSports, '12322 رأسي V'),
+  Channel('الكأس 1', kCatSports, '11919 أفقي H'),
+  Channel('الكأس 2', kCatSports, '11919 أفقي H'),
+  Channel('الكأس 3', kCatSports, '11919 أفقي H'),
+  Channel('الكأس 4', kCatSports, '11919 أفقي H'),
+  // 6) أخبار ووثائقي
+  Channel('القاهرة الإخبارية', kCatNews, '11747 رأسي V'),
+  Channel('إكسترا نيوز', kCatNews, '12092 رأسي V'),
+  Channel('الوثائقية', kCatNews, '11747 رأسي V'),
+  Channel('العربية', kCatNews, '11747 رأسي V', _sArabiya),
+  Channel('العربية الحدث', kCatNews, '11747 رأسي V', _sHadath),
+  Channel('سكاي نيوز عربية', kCatNews, '11977 رأسي V', _sSky),
+  Channel('الجزيرة', kCatNews, '10971 رأسي V', _sJazeera),
+  Channel('ناشيونال جيوغرافيك أبوظبي', kCatNews, '11411 أفقي H'),
+  // 7) أطفال
+  Channel('Cartoon Network بالعربية', kCatKids, '11277 رأسي V'),
+  Channel('سبيستون Spacetoon', kCatKids, '11785 رأسي V'),
+  Channel('طيور الجنة', kCatKids, '11277 رأسي V'),
+  Channel('كراميش', kCatKids, '11430 رأسي V'),
+  Channel('وناسة بيبي', kCatKids, '11430 رأسي V'),
+  Channel('ماجد للأطفال', kCatKids, '11411 أفقي H'),
+  // 8) دينية
+  Channel('القرآن الكريم السعودية', kCatReligion, '12149 أفقي H', _sQuran),
+  Channel('السنة النبوية', kCatReligion, '12149 أفقي H', _sSunnah),
+  Channel('مصر قرآن كريم', kCatReligion, '10853 أفقي H'),
+  Channel('اقرأ', kCatReligion, '12034 أفقي H'),
+  Channel('الرسالة', kCatReligion, '11296 أفقي H'),
+];
+
+class SmakovicTvApp extends StatelessWidget {
+  const SmakovicTvApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Smakovic TV',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark(useMaterial3: true).copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0B1220),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF22C55E),
+          secondary: Color(0xFFF59E0B),
+          surface: Color(0xFF16213A),
+        ),
+      ),
+      builder: (context, child) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: child ?? const SizedBox.shrink(),
+      ),
+      home: const HomePage(),
+    );
+  }
+}
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  String _category = 'شغالة الآن ▶️';
+  String _query = '';
+  Set<String> _favorites = <String>{};
+  final TextEditingController _search = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFavorites();
+  }
+
+  Future<void> _loadFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _favorites = (prefs.getStringList('favorites') ?? <String>[]).toSet();
+    });
+  }
+
+  Future<void> _toggleFavorite(Channel ch) async {
+    setState(() {
+      if (_favorites.contains(ch.name)) {
+        _favorites.remove(ch.name);
+      } else {
+        _favorites.add(ch.name);
+      }
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('favorites', _favorites.toList());
+  }
+
+  List<Channel> get _visible {
+    Iterable<Channel> list = kChannels;
+    if (_category == 'شغالة الآن ▶️') {
+      list = list.where((c) => c.playable);
+    } else if (_category == 'المفضلة ⭐') {
+      list = list.where((c) => _favorites.contains(c.name));
+    } else if (_category != 'الكل') {
+      list = list.where((c) => c.category == _category);
+    }
+    final q = _query.trim();
+    if (q.isNotEmpty) {
+      list = list.where((c) => c.name.contains(q) || c.freq.contains(q));
+    }
+    final out = list.toList()
+      ..sort((a, b) {
+        if (a.playable != b.playable) return a.playable ? -1 : 1;
+        return a.name.compareTo(b.name);
+      });
+    return out;
+  }
+
+  void _open(Channel ch) {
+    if (ch.playable) {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => PlayerPage(channel: ch)),
+      );
+    } else {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(ch.name),
+          content: Text(
+            'القناة دي مالهاش بث رسمي مجاني مباشر داخل التطبيق حاليًا.\n\n'
+            '📡 ترددها على نايل سات: ${ch.freq}\n'
+            'معدل الترميز: 27500\n\n'
+            'تقدر تشوفها على الرسيفر بالتردد ده، أو على المنصة الرسمية للقناة.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('تمام'),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final channels = _visible;
+    final playableCount = kChannels.where((c) => c.playable).length;
+    final width = MediaQuery.of(context).size.width;
+    final columns = width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2));
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0B1220),
+        title: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.asset('assets/logo.png',
+                  width: 42, height: 42, fit: BoxFit.cover),
+            ),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Smakovic TV 📺',
+                      style: TextStyle(fontWeight: FontWeight.w900)),
+                  Text('قنوات مجانية قانونية • بث رسمي مباشر',
+                      style: TextStyle(fontSize: 12, color: Colors.white70)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+            child: TextField(
+              controller: _search,
+              onChanged: (v) => setState(() => _query = v),
+              decoration: InputDecoration(
+                hintText: 'دوّر على قناة أو تردد…',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          _search.clear();
+                          setState(() => _query = '');
+                        },
+                      ),
+                filled: true,
+                fillColor: const Color(0xFF16213A),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          SizedBox(
+            height: 52,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              itemCount: kCategories.length,
+              itemBuilder: (context, i) {
+                final cat = kCategories[i];
+                final selected = cat == _category;
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                  child: ChoiceChip(
+                    label: Text(cat),
+                    selected: selected,
+                    onSelected: (_) => setState(() => _category = cat),
+                  ),
+                );
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Row(
+              children: [
+                const Icon(Icons.live_tv, size: 18, color: Color(0xFF22C55E)),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '$playableCount قنوات شغالة بث رسمي مباشر من أصل ${kChannels.length} قناة • الباقي بتردده على نايل سات',
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: channels.isEmpty
+                ? const Center(
+                    child: Text('مفيش قنوات هنا لسه ⭐\nضيف قنواتك للمفضلة من النجمة',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white70)),
+                  )
+                : GridView.builder(
+                    padding: const EdgeInsets.all(14),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 12,
+                      childAspectRatio: 1.05,
+                    ),
+                    itemCount: channels.length,
+                    itemBuilder: (context, i) {
+                      final ch = channels[i];
+                      final fav = _favorites.contains(ch.name);
+                      return Card(
+                        color: const Color(0xFF16213A),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          side: BorderSide(
+                            color: ch.playable
+                                ? const Color(0xFF22C55E)
+                                : Colors.white12,
+                            width: ch.playable ? 1.6 : 1,
+                          ),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(18),
+                          autofocus: i == 0,
+                          onTap: () => _open(ch),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      ch.playable
+                                          ? Icons.play_circle_fill
+                                          : Icons.satellite_alt,
+                                      color: ch.playable
+                                          ? const Color(0xFF22C55E)
+                                          : Colors.white54,
+                                      size: 30,
+                                    ),
+                                    const Spacer(),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      icon: Icon(
+                                        fav ? Icons.star : Icons.star_border,
+                                        color: fav
+                                            ? const Color(0xFFF59E0B)
+                                            : Colors.white54,
+                                      ),
+                                      onPressed: () => _toggleFavorite(ch),
+                                    ),
+                                  ],
+                                ),
+                                const Spacer(),
+                                Text(
+                                  ch.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w800, fontSize: 16),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(ch.category,
+                                    style: const TextStyle(
+                                        color: Colors.white60, fontSize: 12)),
+                                Text('📡 ${ch.freq}',
+                                    style: const TextStyle(
+                                        color: Colors.white60, fontSize: 12)),
+                                const SizedBox(height: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: ch.playable
+                                        ? const Color(0xFF14532D)
+                                        : const Color(0xFF334155),
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: Text(
+                                    ch.playable
+                                        ? 'بث مباشر ▶️'
+                                        : 'غير متاحة أونلاين',
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class PlayerPage extends StatefulWidget {
+  final Channel channel;
+  const PlayerPage({super.key, required this.channel});
+  @override
+  State<PlayerPage> createState() => _PlayerPageState();
+}
+
+class _PlayerPageState extends State<PlayerPage> {
+  VideoPlayerController? _controller;
+  bool _loading = true;
+  String? _error;
+  bool _showControls = true;
+  Timer? _hideTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+      DeviceOrientation.portraitUp,
+    ]);
+    _start();
+  }
+
+  Future<void> _start() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final old = _controller;
+    final controller = VideoPlayerController.networkUrl(
+      Uri.parse(widget.channel.stream!),
+      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+    );
+    _controller = controller;
+    await old?.dispose();
+    try {
+      await controller.initialize().timeout(const Duration(seconds: 30));
+      await controller.setLooping(false);
+      await controller.play();
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _armHide();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'البث ما اشتغلش دلوقتي. ممكن يكون مقيد في بلدك أو الرابط اتغير.';
+      });
+    }
+  }
+
+  void _armHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) setState(() => _showControls = false);
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _showControls = !_showControls);
+    if (_showControls) _armHide();
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    _controller?.dispose();
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    final ready = controller != null && controller.value.isInitialized;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: GestureDetector(
+        onTap: _toggleControls,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (ready)
+              Center(
+                child: AspectRatio(
+                  aspectRatio: controller.value.aspectRatio == 0
+                      ? 16 / 9
+                      : controller.value.aspectRatio,
+                  child: VideoPlayer(controller),
+                ),
+              ),
+            if (_loading)
+              const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 14),
+                    Text('بيحمّل البث المباشر…'),
+                  ],
+                ),
+              ),
+            if (_error != null)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.error_outline, size: 52),
+                      const SizedBox(height: 12),
+                      Text(_error!, textAlign: TextAlign.center),
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        onPressed: _start,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('حاول تاني'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (_showControls)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(8, 28, 16, 14),
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.black87, Colors.transparent],
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(widget.channel.name,
+                                style: const TextStyle(
+                                    fontSize: 20, fontWeight: FontWeight.w900)),
+                            Text(
+                                'بث رسمي مباشر • نايل سات ${widget.channel.freq}',
+                                style: const TextStyle(color: Colors.white70)),
+                          ],
+                        ),
+                      ),
+                      const Chip(
+                        label: Text('LIVE 🔴'),
+                        backgroundColor: Color(0xFF7F1D1D),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (_showControls && ready)
+              Positioned(
+                bottom: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 26),
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.topCenter,
+                      colors: [Colors.black87, Colors.transparent],
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      IconButton.filled(
+                        iconSize: 34,
+                        icon: Icon(controller.value.isPlaying
+                            ? Icons.pause
+                            : Icons.play_arrow),
+                        onPressed: () async {
+                          if (controller.value.isPlaying) {
+                            await controller.pause();
+                          } else {
+                            await controller.play();
+                          }
+                          if (mounted) setState(() {});
+                          _armHide();
+                        },
+                      ),
+                      const SizedBox(width: 14),
+                      IconButton.filledTonal(
+                        iconSize: 28,
+                        icon: const Icon(Icons.refresh),
+                        onPressed: _start,
+                      ),
+                      const SizedBox(width: 14),
+                      IconButton.filledTonal(
+                        iconSize: 28,
+                        icon: Icon(controller.value.volume == 0
+                            ? Icons.volume_off
+                            : Icons.volume_up),
+                        onPressed: () async {
+                          await controller
+                              .setVolume(controller.value.volume == 0 ? 1 : 0);
+                          if (mounted) setState(() {});
+                          _armHide();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
