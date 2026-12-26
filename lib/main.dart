@@ -1397,7 +1397,7 @@ class _PlayerPageState extends State<PlayerPage>
       }
       _resumed = true;
       if (target != null && target > Duration.zero) {
-        await controller.seekTo(target);
+        await controller?.seekTo(target);
       }
       await controller.play();
       _bufferingSince = null;
@@ -2025,7 +2025,7 @@ class _PlayerPageState extends State<PlayerPage>
                                     .toDouble(),
                                 max: duration.inMilliseconds.toDouble(),
                                 onChanged: (v) async {
-                                  await controller.seekTo(
+                                  await controller?.seekTo(
                                       Duration(milliseconds: v.toInt()));
                                   if (mounted) setState(() {});
                                 },
