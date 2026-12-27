@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.5.2+16';
+const String kAppVersion = '1.6.0+17';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -93,8 +93,21 @@ class AppSettings {
     } catch (_) {}
   }
 
+  Timer? _saveTimer;
   Future<void> save() async {
     revision.value++;
+    // تجميع الحفظ: تغييرات متتالية سريعة (سلايدر/اختيارات) بتتكتب
+    // مرة واحدة بدل عشرين كتابة SharedPreferences كل مرة.
+    _saveTimer?.cancel();
+    final done = Completer<void>();
+    _saveTimer = Timer(const Duration(milliseconds: 150), () async {
+      await _saveNow();
+      if (!done.isCompleted) done.complete();
+    });
+    return done.future;
+  }
+
+  Future<void> _saveNow() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('set_watermark_on', watermarkOn);
@@ -266,6 +279,168 @@ Widget sheetSafe(BuildContext context, Widget child) {
       child: child,
     ),
   );
+}
+
+/// ألوان الستايل الجديد: أسود فخم ودهبي، واللوجو هو نجم الشاشة.
+const Color kGold = Color(0xFFD4AF37);
+const Color kGoldLight = Color(0xFFF3D27A);
+const Color kLuxBg = Color(0xFF070604);
+const Color kLuxSurface = Color(0xFF17130C);
+const Color kLuxBorder = Color(0xFF3A2E14);
+
+/// مقاسات الشاشة: موبايل / تابلت / ويندوز / شاشة أندرويد كبيرة وTV بوكس.
+/// كل الأعمدة والمسافات والخطوط بتتدرج من هنا عشان مفيش عنصر
+/// يتقص أو يتزنق في أي مقاس.
+class _Screen {
+  final double width;
+  final double height;
+  const _Screen(this.width, this.height);
+  factory _Screen.of(BuildContext context) {
+    final size = MediaQuery.of(context).size;
+    return _Screen(size.width, size.height);
+  }
+  bool get isPhone => width < 600;
+  bool get isTablet => width >= 600 && width < 1024;
+  bool get isLarge => width >= 1024; // ويندوز وشاشات أندرويد الكبيرة
+  bool get isTvLike => width >= 1280 || AppSettings.instance.tvMode;
+  double get pad => isPhone ? 14 : (isTablet ? 22 : 36);
+  double get logoSize => isPhone ? 96 : (isTablet ? 124 : 152);
+  double get titleSize => isPhone ? 27 : (isTablet ? 34 : 42);
+  double get cardMaxWidth {
+    final base = isPhone ? 205.0 : (isTablet ? 220.0 : 240.0);
+    // إعداد حجم الكروت: -1 أكبر، 1 أصغر.
+    return base * (1 - AppSettings.instance.gridDelta * 0.16);
+  }
+}
+
+/// هيدر اللوجو البارز: اللوجو الحقيقي كبير في النص على خلفية سوداء
+/// بتوهج دهبي، وتحته اسم البرنامج. شكله ما بيتغيرش، بس بيبرز.
+class _LuxuryHeader extends StatelessWidget {
+  final String subtitle;
+  final List<Widget> actions;
+  const _LuxuryHeader({required this.subtitle, this.actions = const []});
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = _Screen.of(context);
+    final logo = screen.logoSize;
+    return Container(
+      width: double.infinity,
+      decoration: const BoxDecoration(
+        gradient: RadialGradient(
+          center: Alignment(0, -0.55),
+          radius: 1.15,
+          colors: [Color(0xFF2A2110), kLuxBg],
+          stops: [0.0, 0.72],
+        ),
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+              screen.pad, 8, screen.pad, screen.isPhone ? 14 : 20),
+          child: Column(
+            children: [
+              if (actions.isNotEmpty)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: actions,
+                ),
+              Container(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: kGold.withValues(alpha: 0.34),
+                      blurRadius: 42,
+                      spreadRadius: 2,
+                    ),
+                  ],
+                  border: Border.all(color: kGold, width: 1.6),
+                ),
+                child: ClipOval(
+                  child: Image.asset(
+                    'assets/logo.png',
+                    width: logo,
+                    height: logo,
+                    fit: BoxFit.cover,
+                    cacheWidth: legacyCacheWidth(384),
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, __, ___) => SizedBox(
+                      width: logo,
+                      height: logo,
+                      child: const Icon(Icons.live_tv,
+                          color: kGold, size: 52),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'SMAKOVIC TV',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: screen.titleSize,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 2.2,
+                  color: kGoldLight,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: screen.isPhone ? 13 : 15,
+                  color: Colors.white70,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// إطار تركيز ريموت واضح حوالين أي كارت (شاشات كبيرة وTV بوكس).
+class _FocusRing extends StatefulWidget {
+  final Widget child;
+  final double radius;
+  const _FocusRing({required this.child, this.radius = 18});
+  @override
+  State<_FocusRing> createState() => _FocusRingState();
+}
+
+class _FocusRingState extends State<_FocusRing> {
+  bool _focused = false;
+  @override
+  Widget build(BuildContext context) {
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        if (mounted && v != _focused) setState(() => _focused = v);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 120),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(widget.radius),
+          border: Border.all(
+            color: _focused ? kGold : Colors.transparent,
+            width: _focused ? 2.6 : 0,
+          ),
+          boxShadow: _focused
+              ? [
+                  BoxShadow(
+                    color: kGold.withValues(alpha: 0.35),
+                    blurRadius: 16,
+                  ),
+                ]
+              : const [],
+        ),
+        child: widget.child,
+      ),
+    );
+  }
 }
 
 /// علامة مائية خفيفة بلوجو Smakovic TV: فوق البث في ركن المشغل
@@ -674,7 +849,10 @@ List<Channel> parseM3u(String text) => parseM3uFull(text).channels;
 /// رابط .m3u8 ممكن يرجّع قائمة قنوات كاملة والعكس.
 bool isHlsStreamText(String text) {
   final t = text.toUpperCase();
-  if (t.contains('#EXTINF')) return false;
+  // قائمة قنوات حقيقية فيها #EXTINF:-1 بخصائص/أقسام. بث HLS
+  // المباشر (media playlist) فيه #EXTINF:10.0 للمقاطع، فما ينفعش
+  // وجود #EXTINF لوحده ينفي إنه بث مباشر.
+  if (t.contains('#EXTINF:-1') || t.contains('GROUP-TITLE')) return false;
   return t.contains('#EXT-X-STREAM-INF') ||
       t.contains('#EXT-X-TARGETDURATION') ||
       t.contains('#EXT-X-MEDIA-SEQUENCE') ||
@@ -782,9 +960,10 @@ class M3uTempWriter {
     if (!_closed) {
       _closed = true;
       _flush();
+      // قفل gzip بيقفّل ملف الإخراج نفسه؛ flush بعده بيعلّق للأبد
+      // (اتأكد باختبار محلي). بنستنى done بس.
       _gzipSink.close();
-      await _fileSink.flush();
-      await _fileSink.close();
+      await _fileSink.done;
     }
     return file.path;
   }
@@ -794,7 +973,7 @@ class M3uTempWriter {
       if (!_closed) {
         _closed = true;
         _gzipSink.close();
-        await _fileSink.close();
+        await _fileSink.done;
       }
     } catch (_) {}
     try {
@@ -1388,16 +1567,16 @@ ThemeData _appTheme(String name, bool tvMode) {
         const Color(0xFFEC4899), const Color(0xFF33151F)),
     'mono' => (const Color(0xFF0A0A0A), const Color(0xFFE5E7EB),
         const Color(0xFF9CA3AF), const Color(0xFF1F1F1F)),
-    _ => (const Color(0xFF0B1220), const Color(0xFF22C55E),
-        const Color(0xFFF59E0B), const Color(0xFF16213A)),
+    _ => (kLuxBg, kGold, kGoldLight, kLuxSurface),
   };
   return ThemeData.dark(useMaterial3: true).copyWith(
     scaffoldBackgroundColor: bg,
     colorScheme: ColorScheme.dark(
         primary: primary, secondary: secondary, surface: surface),
     // وضع التلفزيون: تركيز الريموت باين بوضوح حوالين العنصر المختار.
-    focusColor: primary.withValues(alpha: tvMode ? 0.45 : 0.12),
-    highlightColor: primary.withValues(alpha: tvMode ? 0.35 : 0.12),
+    // تركيز الريموت واضح دايمًا، وأوضح في وضع التلفزيون.
+    focusColor: primary.withValues(alpha: tvMode ? 0.5 : 0.32),
+    highlightColor: primary.withValues(alpha: tvMode ? 0.38 : 0.22),
   );
 }
 
@@ -1419,8 +1598,10 @@ class SmakovicTvApp extends StatelessWidget {
               textDirection: set.rtl ? TextDirection.rtl : TextDirection.ltr,
               child: MediaQuery(
                 data: mq.copyWith(
+                    // سقف لحجم الخط عشان الكروت ما تتقصش على أي شاشة.
                     textScaler: TextScaler.linear(
-                        set.fontScale * (set.tvMode ? 1.15 : 1.0))),
+                        (set.fontScale * (set.tvMode ? 1.15 : 1.0))
+                            .clamp(0.85, 1.35))),
                 child: child ?? const SizedBox.shrink(),
               ),
             );
@@ -1443,6 +1624,15 @@ class _HomePageState extends State<HomePage> {
   String _query = '';
   Set<String> _favorites = <String>{};
   final TextEditingController _search = TextEditingController();
+  Timer? _searchDebounce;
+  // كاش النتائج: البحث والفرز والأقسام ما يتعادوش مع كل إعادة بناء
+  // (ده كان بيعلّق الشاشة مع قوائم M3U الضخمة).
+  List<Channel>? _allCache;
+  List<String>? _catCache;
+  List<Channel>? _visibleCache;
+  String _visibleKey = '';
+  int _favVersion = 0;
+  int _playableCountCache = -1;
 
   // القائمة الحالية: تبدأ بالمدمجة، ثم آخر نسخة محفوظة، ثم تحديث أونلاين.
   List<Channel> _channels = kEmbeddedChannels;
@@ -1535,13 +1725,24 @@ class _HomePageState extends State<HomePage> {
       _kOpenFileChannel.setMethodCallHandler(null);
     }
     _autoRefreshTimer?.cancel();
+    _searchDebounce?.cancel();
     _search.dispose();
     super.dispose();
   }
 
-  List<Channel> get _allChannels => <Channel>[..._channels, ..._userChannels];
+  List<Channel> get _allChannels =>
+      _allCache ??= <Channel>[..._channels, ..._userChannels];
+
+  void _invalidateHomeCache() {
+    _allCache = null;
+    _catCache = null;
+    _visibleCache = null;
+    _playableCountCache = -1;
+  }
 
   List<String> get _categories {
+    final cached = _catCache;
+    if (cached != null) return cached;
     final present = _allChannels.map((c) => c.category).toSet();
     final known = kCategories
         .where((c) =>
@@ -1552,7 +1753,7 @@ class _HomePageState extends State<HomePage> {
             present.contains(c))
         .toList();
     final extra = present.where((c) => !known.contains(c)).toList()..sort();
-    return <String>[...known, ...extra];
+    return _catCache = <String>[...known, ...extra];
   }
 
   List<Channel>? _parseChannelList(String body) {
@@ -1610,6 +1811,7 @@ class _HomePageState extends State<HomePage> {
       if (parsed == null || !mounted || _remoteLoaded) return;
       final atMs = prefs.getInt(_kCacheAtKey);
       setState(() {
+        _invalidateHomeCache();
         _channels = parsed;
         _listVersion = prefs.getString(_kCacheVersionKey);
         _updateStatus = atMs == null
@@ -1658,6 +1860,7 @@ class _HomePageState extends State<HomePage> {
       }
       if (!mounted) return;
       setState(() {
+        _invalidateHomeCache();
         _remoteLoaded = true;
         _channels = parsed;
         _listVersion = version;
@@ -1699,6 +1902,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _toggleFavorite(Channel ch) async {
+    _favVersion++;
     setState(() {
       if (_favorites.contains(ch.favKey)) {
         _favorites.remove(ch.favKey);
@@ -1711,6 +1915,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   List<Channel> get _visible {
+    final key =
+        '$_category|${_query.trim()}|$_favVersion|${_channels.length}|${_userChannels.length}|${identityHashCode(_channels)}|${identityHashCode(_userChannels)}';
+    final cached = _visibleCache;
+    if (cached != null && _visibleKey == key) return cached;
     Iterable<Channel> list = _allChannels;
     if (_category == 'شغالة الآن ▶️') {
       list = list.where((c) => c.playable);
@@ -1734,7 +1942,8 @@ class _HomePageState extends State<HomePage> {
         return a.name.compareTo(b.name);
       });
     }
-    return out;
+    _visibleKey = key;
+    return _visibleCache = out;
   }
 
 
@@ -2055,6 +2264,7 @@ class _HomePageState extends State<HomePage> {
           active == null ? <Channel>[] : await loadM3uChannels(active);
       if (!mounted) return;
       setState(() {
+        _invalidateHomeCache();
         _m3uListsCount = lists.length;
         if (active == null) {
           _userChannels = <Channel>[];
@@ -2146,184 +2356,359 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Widget _channelCard(Channel ch) {
+    final fav = _favorites.contains(ch.favKey);
+    return _FocusRing(
+      child: Card(
+        color: kLuxSurface,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(
+            color: ch.playable ? kGold : kLuxBorder,
+            width: ch.playable ? 1.4 : 1,
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () => _open(ch),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (ch.logo != null)
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.network(
+                          ch.logo!,
+                          width: 38,
+                          height: 38,
+                          fit: BoxFit.contain,
+                          cacheWidth: legacyCacheWidth(96),
+                          filterQuality: FilterQuality.low,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => Icon(
+                            ch.playable
+                                ? Icons.play_circle_fill
+                                : Icons.satellite_alt,
+                            color: kGold,
+                            size: 30,
+                          ),
+                        ),
+                      )
+                    else
+                      Icon(
+                        ch.playable
+                            ? Icons.play_circle_fill
+                            : Icons.satellite_alt,
+                        color: ch.playable ? kGold : Colors.white54,
+                        size: 30,
+                      ),
+                    const Spacer(),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        fav ? Icons.star : Icons.star_border,
+                        color: fav ? kGold : Colors.white54,
+                      ),
+                      onPressed: () => _toggleFavorite(ch),
+                    ),
+                  ],
+                ),
+                const Spacer(),
+                Text(
+                  ch.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w800, fontSize: 16),
+                ),
+                const SizedBox(height: 4),
+                Text(ch.category,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style:
+                        const TextStyle(color: Colors.white60, fontSize: 12)),
+                Text(ch.isUser ? '📂 من قائمتك' : '📡 ${ch.freq}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style:
+                        const TextStyle(color: Colors.white60, fontSize: 12)),
+                const SizedBox(height: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: ch.playable
+                        ? const Color(0xFF3A2E14)
+                        : const Color(0xFF26221C),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    ch.isUser
+                        ? 'من قائمتك ▶️'
+                        : (ch.playable ? 'بث مباشر ▶️' : 'غير متاحة أونلاين'),
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final channels = _visible;
-    final playableCount = _channels.where((c) => c.playable).length;
-    final width = MediaQuery.of(context).size.width;
-    final columns = gridColumns(width > 1600
-        ? 7
-        : (width > 1300 ? 6 : (width > 1100 ? 5 : (width > 700 ? 4 : (width > 450 ? 3 : 2)))));
+    if (_playableCountCache < 0) {
+      _playableCountCache = _channels.where((c) => c.playable).length;
+    }
+    final playableCount = _playableCountCache;
+    final screen = _Screen.of(context);
+    final pad = screen.pad;
+    // صف أفقي للقنوات الشغالة (زي الموكاب) من غير ما يلغي الشبكة.
+    final liveRow = _category == 'شغالة الآن ▶️' && _query.trim().isEmpty
+        ? channels
+        : const <Channel>[];
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
-        title: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: Image.asset('assets/logo.png',
-                  width: 42, height: 42, fit: BoxFit.cover),
-            ),
-            const SizedBox(width: 10),
-            const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Smakovic TV 📺',
-                      style: TextStyle(fontWeight: FontWeight.w900)),
-                  Text('قنوات مجانية قانونية • IPTV باشتراكك',
-                      style: TextStyle(fontSize: 12, color: Colors.white70)),
-                ],
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'IPTV اشتراكي',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const IptvPage()),
-            ),
-            icon: const Icon(Icons.satellite_alt),
-          ),
-          IconButton(
-            tooltip: 'قوائم M3U / M3U8 بتاعتي',
-            onPressed: _openMyList,
-            icon: const Icon(Icons.folder_open),
-          ),
-          IconButton(
-            tooltip: 'الإعدادات ⚙️',
-            onPressed: _openSettings,
-            icon: const Icon(Icons.settings),
-          ),
-          IconButton(
-            tooltip: 'تحديث القنوات',
-            onPressed:
-                _updating ? null : () => _refreshChannels(manual: true),
-            icon: _updating
-                ? const SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2.4),
-                  )
-                : const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: _WatermarkBackground(child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
-            child: TextField(
-              controller: _search,
-              onChanged: (v) => setState(() => _query = v),
-              decoration: InputDecoration(
-                hintText: 'دوّر على قناة أو تردد…',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: _query.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () {
-                          _search.clear();
-                          setState(() => _query = '');
-                        },
+      body: _WatermarkBackground(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1920),
+            child: CustomScrollView(
+              // شبكة افتراضية (Sliver) بتتبني على قد اللي باين بس،
+              // فالقوائم الضخمة ما تعلّقش التمرير.
+              cacheExtent: legacyDeviceActive ? 240 : 480,
+              slivers: [
+                SliverToBoxAdapter(
+                  child: _LuxuryHeader(
+                    subtitle: 'قنوات مجانية قانونية • IPTV باشتراكك',
+                    actions: [
+                      IconButton(
+                        tooltip: 'IPTV اشتراكي',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                              builder: (_) => const IptvPage()),
+                        ),
+                        icon: const Icon(Icons.satellite_alt, color: kGold),
                       ),
-                filled: true,
-                fillColor: const Color(0xFF16213A),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-          ),
-          SizedBox(
-            height: 52,
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: _categories.length,
-              itemBuilder: (context, i) {
-                final cat = _categories[i];
-                final selected = cat == _category;
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-                  child: ChoiceChip(
-                    label: Text(cat),
-                    selected: selected,
-                    onSelected: (_) => setState(() => _category = cat),
-                  ),
-                );
-              },
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Row(
-              children: [
-                const Icon(Icons.live_tv, size: 18, color: Color(0xFF22C55E)),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '$playableCount قنوات شغالة بث رسمي مباشر من أصل ${_channels.length} قناة • الباقي بتردده على نايل سات',
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 13),
+                      IconButton(
+                        tooltip: 'قوائم M3U / M3U8 بتاعتي',
+                        onPressed: _openMyList,
+                        icon: const Icon(Icons.folder_open, color: kGold),
                       ),
-                      Text(
-                        _updating
-                            ? 'بيحدّث القنوات أونلاين…'
-                            : '🔄 $_updateStatus'
-                                '${_listVersion == null ? '' : ' • نسخة القائمة: $_listVersion'}',
-                        style: const TextStyle(
-                            color: Colors.white54, fontSize: 12),
+                      IconButton(
+                        tooltip: 'الإعدادات ⚙️',
+                        onPressed: _openSettings,
+                        icon: const Icon(Icons.settings, color: kGold),
+                      ),
+                      IconButton(
+                        tooltip: 'تحديث القنوات',
+                        onPressed: _updating
+                            ? null
+                            : () => _refreshChannels(manual: true),
+                        icon: _updating
+                            ? const SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2.4),
+                              )
+                            : const Icon(Icons.refresh, color: kGold),
                       ),
                     ],
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: _updating
-                      ? null
-                      : () => _refreshChannels(manual: true),
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: const Text('تحديث'),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-            child: Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const IptvPage()),
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(pad, 6, pad, 6),
+                    child: TextField(
+                      controller: _search,
+                      onChanged: (v) {
+                        // مهلة قصيرة: البحث ما يشتغلش مع كل حرف.
+                        _searchDebounce?.cancel();
+                        _searchDebounce =
+                            Timer(const Duration(milliseconds: 180), () {
+                          if (mounted) setState(() => _query = v);
+                        });
+                      },
+                      decoration: InputDecoration(
+                        hintText: 'دوّر على قناة أو تردد…',
+                        prefixIcon: const Icon(Icons.search, color: kGold),
+                        suffixIcon: _query.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: const Icon(Icons.clear),
+                                onPressed: () {
+                                  _search.clear();
+                                  setState(() => _query = '');
+                                },
+                              ),
+                        filled: true,
+                        fillColor: kLuxSurface,
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: const BorderSide(color: kLuxBorder),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: const BorderSide(color: kGold),
+                        ),
+                      ),
                     ),
-                    icon: const Icon(Icons.satellite_alt),
-                    label: const Text('IPTV اشتراكي 📡'),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FilledButton.tonalIcon(
-                    onPressed: _openMyList,
-                    icon: const Icon(Icons.folder_open),
-                    label: Text(_userChannels.isEmpty
-                        ? 'قوائم M3U/M3U8 📂 ضيف قائمتك'
-                        : '📂 ${_userM3uName ?? 'قائمتي'} • ${_userChannels.length}'
-                            '${_m3uListsCount > 1 ? ' • $_m3uListsCount قوائم' : ''}'),
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 54,
+                    child: ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      padding: EdgeInsets.symmetric(horizontal: pad - 4),
+                      itemCount: _categories.length,
+                      itemBuilder: (context, i) {
+                        final cat = _categories[i];
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 8),
+                          child: ChoiceChip(
+                            label: Text(cat),
+                            selected: cat == _category,
+                            selectedColor: kGold,
+                            labelStyle: TextStyle(
+                              color: cat == _category
+                                  ? Colors.black
+                                  : Colors.white,
+                              fontWeight: FontWeight.w700,
+                            ),
+                            side: const BorderSide(color: kLuxBorder),
+                            backgroundColor: kLuxSurface,
+                            onSelected: (_) =>
+                                setState(() => _category = cat),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: channels.isEmpty
-                ? Center(
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: pad, vertical: 4),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.live_tv, size: 18, color: kGold),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '$playableCount قنوات شغالة بث رسمي مباشر من أصل ${_channels.length} قناة • الباقي بتردده على نايل سات',
+                                style: const TextStyle(
+                                    color: Colors.white70, fontSize: 13),
+                              ),
+                              Text(
+                                _updating
+                                    ? 'بيحدّث القنوات أونلاين…'
+                                    : '🔄 $_updateStatus'
+                                        '${_listVersion == null ? '' : ' • نسخة القائمة: $_listVersion'}',
+                                style: const TextStyle(
+                                    color: Colors.white54, fontSize: 12),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _updating
+                              ? null
+                              : () => _refreshChannels(manual: true),
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('تحديث'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: pad, vertical: 4),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: kGold,
+                            foregroundColor: Colors.black,
+                            minimumSize: Size(
+                                screen.isPhone ? 150 : 210, 48),
+                          ),
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const IptvPage()),
+                          ),
+                          icon: const Icon(Icons.satellite_alt),
+                          label: const Text('IPTV اشتراكي 📡'),
+                        ),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            minimumSize: Size(
+                                screen.isPhone ? 170 : 260, 48),
+                          ),
+                          onPressed: _openMyList,
+                          icon: const Icon(Icons.folder_open),
+                          label: Text(_userChannels.isEmpty
+                              ? 'قوائم M3U/M3U8 📂 ضيف قائمتك'
+                              : '📂 ${_userM3uName ?? 'قائمتي'} • ${_userChannels.length}'
+                                  '${_m3uListsCount > 1 ? ' • $_m3uListsCount قوائم' : ''}'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (liveRow.isNotEmpty) ...[
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(pad, 14, pad, 8),
+                      child: const Text('شغالة الآن ▶️',
+                          style: TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 18,
+                              color: kGoldLight)),
+                    ),
+                  ),
+                  SliverToBoxAdapter(
+                    child: SizedBox(
+                      height: screen.isPhone ? 196 : 224,
+                      child: ListView.builder(
+                        scrollDirection: Axis.horizontal,
+                        padding: EdgeInsets.symmetric(horizontal: pad - 4),
+                        itemCount: liveRow.length,
+                        itemBuilder: (context, i) => Container(
+                          width: screen.isPhone ? 158 : 196,
+                          padding: const EdgeInsets.symmetric(horizontal: 5),
+                          child: _channelCard(liveRow[i]),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(pad, 16, pad, 8),
+                    child: Text(_category,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w900,
+                            fontSize: 18,
+                            color: kGoldLight)),
+                  ),
+                ),
+                if (channels.isEmpty)
+                  SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
                       child: Column(
@@ -2348,126 +2733,29 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   )
-                : GridView.builder(
-                    padding: const EdgeInsets.all(14),
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: columns,
-                      mainAxisSpacing: 12,
-                      crossAxisSpacing: 12,
-                      childAspectRatio: 1.05,
+                else
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(pad, 4, pad, 28),
+                    sliver: SliverGrid.builder(
+                      // أعمدة تتدرج مع عرض الشاشة تلقائيًا: موبايل
+                      // وتابلت وويندوز وشاشات أندرويد كبيرة.
+                      gridDelegate:
+                          SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: screen.cardMaxWidth,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        childAspectRatio: 1.02,
+                      ),
+                      itemCount: channels.length,
+                      itemBuilder: (context, i) =>
+                          _channelCard(channels[i]),
                     ),
-                    itemCount: channels.length,
-                    itemBuilder: (context, i) {
-                      final ch = channels[i];
-                      final fav = _favorites.contains(ch.favKey);
-                      return Card(
-                        color: const Color(0xFF16213A),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          side: BorderSide(
-                            color: ch.playable
-                                ? const Color(0xFF22C55E)
-                                : Colors.white12,
-                            width: ch.playable ? 1.6 : 1,
-                          ),
-                        ),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(18),
-                          autofocus: i == 0,
-                          onTap: () => _open(ch),
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    if (ch.logo != null)
-                                      ClipRRect(
-                                        borderRadius: BorderRadius.circular(8),
-                                        child: Image.network(
-                                          ch.logo!,
-                                          width: 38,
-                                          height: 38,
-                                          fit: BoxFit.contain,
-                                          cacheWidth: legacyCacheWidth(96),
-                                          filterQuality: FilterQuality.low,
-                                          errorBuilder: (_, __, ___) => Icon(
-                                            ch.playable
-                                                ? Icons.play_circle_fill
-                                                : Icons.satellite_alt,
-                                            color: const Color(0xFF22C55E),
-                                            size: 30,
-                                          ),
-                                        ),
-                                      )
-                                    else
-                                      Icon(
-                                        ch.playable
-                                            ? Icons.play_circle_fill
-                                            : Icons.satellite_alt,
-                                        color: ch.playable
-                                            ? const Color(0xFF22C55E)
-                                            : Colors.white54,
-                                        size: 30,
-                                      ),
-                                    const Spacer(),
-                                    IconButton(
-                                      visualDensity: VisualDensity.compact,
-                                      icon: Icon(
-                                        fav ? Icons.star : Icons.star_border,
-                                        color: fav
-                                            ? const Color(0xFFF59E0B)
-                                            : Colors.white54,
-                                      ),
-                                      onPressed: () => _toggleFavorite(ch),
-                                    ),
-                                  ],
-                                ),
-                                const Spacer(),
-                                Text(
-                                  ch.name,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w800, fontSize: 16),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(ch.category,
-                                    style: const TextStyle(
-                                        color: Colors.white60, fontSize: 12)),
-                                Text(ch.isUser ? '📂 من قائمتك' : '📡 ${ch.freq}',
-                                    style: const TextStyle(
-                                        color: Colors.white60, fontSize: 12)),
-                                const SizedBox(height: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 3),
-                                  decoration: BoxDecoration(
-                                    color: ch.playable
-                                        ? const Color(0xFF14532D)
-                                        : const Color(0xFF334155),
-                                    borderRadius: BorderRadius.circular(20),
-                                  ),
-                                  child: Text(
-                                    ch.isUser
-                                        ? 'من قائمتك ▶️'
-                                        : (ch.playable
-                                            ? 'بث مباشر ▶️'
-                                            : 'غير متاحة أونلاين'),
-                                    style: const TextStyle(fontSize: 11),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      );
-                    },
                   ),
+              ],
+            ),
           ),
-        ],
-      )),
+        ),
+      ),
     );
   }
 }
@@ -2515,6 +2803,7 @@ class _PlayerPageState extends State<PlayerPage>
   final TextEditingController _panelSearch = TextEditingController();
   final ScrollController _panelScroll = ScrollController();
   Timer? _clockTimer;
+  Timer? _panelDebounce;
 
   Playable get _p => _current;
   List<Playable> get _queue => widget.playable.playlist;
@@ -2553,11 +2842,10 @@ class _PlayerPageState extends State<PlayerPage>
       _ => 'تلقائي (أعلى جودة)',
     };
     _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _watch());
+    // الساعة بتتحدث بس واللوحة مفتوحة؛ إعادة بناء المشغل كل ثانية
+    // كانت بتتعب الأجهزة الضعيفة على الفاضي.
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted &&
-          (_panelOpen || (_showControls && !legacyDeviceActive))) {
-        setState(() {});
-      }
+      if (mounted && _panelOpen) setState(() {});
     });
     _start(_p.url);
     _loadVariants();
@@ -3154,17 +3442,26 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   /// مجموعات القنوات بترتيب ظهورها وعدد كل مجموعة.
+  List<(String, int)>? _panelGroupsCache;
   List<(String, int)> _panelGroups() {
+    final cached = _panelGroupsCache;
+    if (cached != null) return cached;
     final counts = <String, int>{};
     for (final q in _queue) {
       final g = q.group.isEmpty ? 'قنوات' : q.group;
       counts[g] = (counts[g] ?? 0) + 1;
     }
-    return counts.entries.map((e) => (e.key, e.value)).toList();
+    return _panelGroupsCache =
+        counts.entries.map((e) => (e.key, e.value)).toList();
   }
 
   /// قنوات اللوحة الحالية: (ترتيبها في القائمة الكلية، القناة).
+  List<(int, Playable)>? _panelEntriesCache;
+  String _panelEntriesKey = '';
   List<(int, Playable)> _panelEntries() {
+    final cacheKey = '$_panelGroup|${_panelQuery.trim().toLowerCase()}';
+    final cached = _panelEntriesCache;
+    if (cached != null && _panelEntriesKey == cacheKey) return cached;
     final q = _panelQuery.trim().toLowerCase();
     final out = <(int, Playable)>[];
     for (var i = 0; i < _queue.length; i++) {
@@ -3177,7 +3474,8 @@ class _PlayerPageState extends State<PlayerPage>
       }
       out.add((i, item));
     }
-    return out;
+    _panelEntriesKey = cacheKey;
+    return _panelEntriesCache = out;
   }
 
   void _saveResume() {
@@ -3289,7 +3587,8 @@ class _PlayerPageState extends State<PlayerPage>
     final nowUi = DateTime.now();
     if (mounted &&
         _showControls &&
-        nowUi.difference(_lastTickUi).inMilliseconds >= 500) {
+        !_p.isLive &&
+        nowUi.difference(_lastTickUi).inMilliseconds >= 1000) {
       _lastTickUi = nowUi;
       setState(() {});
     }
@@ -3458,6 +3757,7 @@ class _PlayerPageState extends State<PlayerPage>
     _hideTimer?.cancel();
     _watchdog?.cancel();
     _clockTimer?.cancel();
+    _panelDebounce?.cancel();
     _panelSearch.dispose();
     _panelScroll.dispose();
     _toastTimer?.cancel();
@@ -4012,7 +4312,13 @@ class _PlayerPageState extends State<PlayerPage>
                   padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
                   child: TextField(
                     controller: _panelSearch,
-                    onChanged: (v) => setState(() => _panelQuery = v),
+                    onChanged: (v) {
+                      _panelDebounce?.cancel();
+                      _panelDebounce =
+                          Timer(const Duration(milliseconds: 160), () {
+                        if (mounted) setState(() => _panelQuery = v);
+                      });
+                    },
                     decoration: InputDecoration(
                       hintText: 'دوّر على قناة…',
                       prefixIcon: const Icon(Icons.search),
@@ -4472,7 +4778,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: Text(widget.initialName.isEmpty
             ? 'قائمة M3U / M3U8 جديدة 📂'
             : 'تعديل ${widget.initialName} 📂'),
@@ -4487,7 +4793,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
           if (widget.currentCount > 0) ...[
             const SizedBox(height: 12),
             Card(
-              color: const Color(0xFF16213A),
+              color: kLuxSurface,
               child: ListTile(
                 leading: const Icon(Icons.folder_open,
                     color: Color(0xFF22C55E)),
@@ -4534,7 +4840,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
             const SizedBox(height: 16),
             const LinearProgressIndicator(
               color: Color(0xFF22C55E),
-              backgroundColor: Color(0xFF16213A),
+              backgroundColor: kLuxSurface,
             ),
             const SizedBox(height: 8),
             Text(
@@ -4558,7 +4864,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
               labelText: 'اسم القائمة (زي: اشتراك البيت)',
               prefixIcon: const Icon(Icons.label_outline),
               filled: true,
-              fillColor: const Color(0xFF16213A),
+              fillColor: kLuxSurface,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(16),
                 borderSide: BorderSide.none,
@@ -4576,7 +4882,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
             decoration: InputDecoration(
               hintText: 'http://…/get.php?username=… أو https://…/channel.m3u8',
               filled: true,
-              fillColor: const Color(0xFF16213A),
+              fillColor: kLuxSurface,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(16),
                 borderSide: BorderSide.none,
@@ -4607,7 +4913,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
             decoration: InputDecoration(
               hintText: '#EXTM3U\n#EXTINF:-1 group-title="أخبار",الجزيرة\nhttps://…',
               filled: true,
-              fillColor: const Color(0xFF16213A),
+              fillColor: kLuxSurface,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(16),
                 borderSide: BorderSide.none,
@@ -4821,7 +5127,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
       },
       child: Scaffold(
         appBar: AppBar(
-          backgroundColor: const Color(0xFF0B1220),
+          backgroundColor: kLuxBg,
           title: const Text('قوائم M3U / M3U8 بتاعتي 📂'),
           leading: IconButton(
             icon: const Icon(Icons.arrow_back),
@@ -4855,7 +5161,7 @@ class _M3uListsPageState extends State<M3uListsPage> {
                       return Card(
                         color: active
                             ? const Color(0xFF14532D)
-                            : const Color(0xFF16213A),
+                            : kLuxSurface,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16),
                           side: BorderSide(
@@ -5346,8 +5652,7 @@ Future<void> _writeTextGzip(File file, String text) async {
   }
   if (buf.isNotEmpty) gzipSink.add(utf8.encode(buf.toString()));
   gzipSink.close();
-  await fileSink.flush();
-  await fileSink.close();
+  await fileSink.done;
 }
 
 /// حفظ القوائم: المحتوى في ملفات مضغوطة على الجهاز والبيانات
@@ -5420,6 +5725,7 @@ Future<List<M3uListEntry>> saveM3uLists(
     } catch (_) {}
   }
   _m3uChannelsCache.clear();
+  _m3uCatalogCache.clear();
   return normalized;
 }
 
@@ -5529,17 +5835,28 @@ class EpgEntry {
 
 /// تحويل محتوى M3U لعناصر كتالوج تظهر في شاشات القنوات/الأفلام/
 /// المسلسلات زي Xtream بالظبط (أقسامها من group-title).
+final Map<String, Future<(List<XtreamCategory>, List<XtreamItem>)>>
+    _m3uCatalogCache =
+    <String, Future<(List<XtreamCategory>, List<XtreamItem>)>>{};
+
 Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
     String type) async {
   try {
     final active = await activeM3uList();
     if (active == null) return (<XtreamCategory>[], <XtreamItem>[]);
+    // كاش لكل نوع: التحويل الضخم ما يتعادش مع كل فتح تبويب.
+    final key = '${active.id}|${active.atMs}|$type';
+    return _m3uCatalogCache.putIfAbsent(key, () async {
     final channels = (await loadM3uChannels(active))
         .where((c) => c.kind == type)
         .toList();
     final cats = <String, XtreamCategory>{};
     final items = <XtreamItem>[];
+    var converted = 0;
     for (final c in channels) {
+      if (++converted % 8000 == 0) {
+        await Future<void>.delayed(Duration.zero);
+      }
       final catId = 'm3u:${c.category}';
       cats.putIfAbsent(catId, () => XtreamCategory(catId, '📂 ${c.category}'));
       items.add(XtreamItem(
@@ -5556,6 +5873,7 @@ Future<(List<XtreamCategory>, List<XtreamItem>)> loadM3uCatalog(
       ));
     }
     return (cats.values.toList(), items);
+    });
   } catch (_) {
     return (<XtreamCategory>[], <XtreamItem>[]);
   }
@@ -5587,11 +5905,20 @@ Future<List<EpgEntry>> m3uEpg(String tvgId) async {
         client.close(force: true);
       }
     });
+    // دليل XMLTV ممكن يكون ضخم: التحليل في isolate عشان الواجهة
+    // ما تعلّقش.
+    if (body.length > 200000) {
+      return compute(_parseXmltvArgs,
+          <String, String>{'xml': body, 'id': tvgId});
+    }
     return parseXmltv(body, tvgId);
   } catch (_) {
     return <EpgEntry>[];
   }
 }
+
+List<EpgEntry> _parseXmltvArgs(Map<String, String> args) =>
+    parseXmltv(args['xml'] ?? '', args['id'] ?? '');
 
 List<EpgEntry> parseXmltv(String xml, String channelId) {
   final out = <EpgEntry>[];
@@ -5898,6 +6225,10 @@ class _IptvPageState extends State<IptvPage> {
   String? _expiry;
   bool _loadingCreds = true;
   int _tab = 0;
+  // تبويبات اتفتحت بس هي اللي بتتبني وتتحمّل (كسول): قبل كده الست
+  // شاشات كانت بتتحمّل مرة واحدة وده كان بيعلّق فتح IPTV.
+  final Set<int> _visitedTabs = <int>{0};
+  void _goTab(int i) => setState(() { _tab = i; _visitedTabs.add(i); });
   String _profile = 'الأساسي';
   List<String> _profiles = <String>['الأساسي'];
   bool _kidsOn = false;
@@ -6112,7 +6443,7 @@ class _IptvPageState extends State<IptvPage> {
                     return Card(
                       color: active
                           ? const Color(0xFF14532D)
-                          : const Color(0xFF16213A),
+                          : kLuxSurface,
                       child: ListTile(
                         leading: Icon(
                             active
@@ -6330,10 +6661,10 @@ class _IptvPageState extends State<IptvPage> {
         profile: _profile,
         kidsOn: _kidsOn,
         expiry: _expiry,
-        onOpenTab: (tab, [String hint = '']) => setState(() {
-          _tab = tab;
+        onOpenTab: (tab, [String hint = '']) {
           _liveCategoryHint = hint;
-        }),
+          _goTab(tab);
+        },
       ),
       _CatalogSection(
         key: ValueKey('live-$_profile-$_kidsOn-$_liveCategoryHint-${_activeAccount?.id}-$_m3uActiveId-$_revision'),
@@ -6369,7 +6700,7 @@ class _IptvPageState extends State<IptvPage> {
     ];
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: Text(_kidsOn
             ? 'Smakovic TV 🧒 أطفال'
             : 'IPTV 📡 ${_activeAccount?.name ?? 'قوائم M3U'}'),
@@ -6427,11 +6758,20 @@ class _IptvPageState extends State<IptvPage> {
       ),
       body: _WatermarkBackground(child: LayoutBuilder(
         builder: (context, constraints) {
-          final wide = constraints.maxWidth >= 840;
+          final wide = constraints.maxWidth >= 720;
           final content = Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1680),
-              child: IndexedStack(index: _tab, children: pages),
+              constraints: const BoxConstraints(maxWidth: 1920),
+              child: IndexedStack(
+                index: _tab,
+                children: [
+                  for (var i = 0; i < pages.length; i++)
+                    if (_visitedTabs.contains(i))
+                      pages[i]
+                    else
+                      const SizedBox.shrink(),
+                ],
+              ),
             ),
           );
           if (!wide) return content;
@@ -6439,10 +6779,10 @@ class _IptvPageState extends State<IptvPage> {
           return Row(
             children: [
               NavigationRail(
-                extended: constraints.maxWidth >= 1200,
+                extended: constraints.maxWidth >= 1100,
                 selectedIndex: _tab,
-                onDestinationSelected: (i) => setState(() => _tab = i),
-                labelType: constraints.maxWidth >= 1200
+                onDestinationSelected: _goTab,
+                labelType: constraints.maxWidth >= 1100
                     ? NavigationRailLabelType.none
                     : NavigationRailLabelType.all,
                 destinations: const [
@@ -6467,11 +6807,11 @@ class _IptvPageState extends State<IptvPage> {
           );
         },
       )),
-      bottomNavigationBar: MediaQuery.of(context).size.width >= 840
+      bottomNavigationBar: MediaQuery.of(context).size.width >= 720
           ? null
           : NavigationBar(
               selectedIndex: _tab,
-              onDestinationSelected: (i) => setState(() => _tab = i),
+              onDestinationSelected: _goTab,
               destinations: const [
                 NavigationDestination(
                     icon: Icon(Icons.home), label: 'الرئيسية'),
@@ -6495,7 +6835,7 @@ class _IptvPageState extends State<IptvPage> {
           hintText: hint,
           prefixIcon: Icon(icon),
           filled: true,
-          fillColor: const Color(0xFF16213A),
+          fillColor: kLuxSurface,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(16),
             borderSide: BorderSide.none,
@@ -6503,7 +6843,7 @@ class _IptvPageState extends State<IptvPage> {
         );
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: Text(_editingAccount == null
             ? 'حساب IPTV جديد 📡'
             : 'تعديل ${_editingAccount!.name} 📡'),
@@ -6615,11 +6955,16 @@ class _IptvPageState extends State<IptvPage> {
 String _favPrefsKey(String profile) => 'xt_favs_$profile';
 String _recentPrefsKey(String profile) => 'xt_recent_$profile';
 
+final Map<String, List<XtreamItem>> _storedItemsCache =
+    <String, List<XtreamItem>>{};
+
 Future<List<XtreamItem>> _loadStoredItems(String key) async {
+  final cached = _storedItemsCache[key];
+  if (cached != null) return List<XtreamItem>.from(cached);
   try {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getStringList(key) ?? <String>[];
-    return raw
+    final loaded = raw
         .map((s) {
           try {
             final d = jsonDecode(s);
@@ -6632,12 +6977,15 @@ Future<List<XtreamItem>> _loadStoredItems(String key) async {
         })
         .whereType<XtreamItem>()
         .toList();
+    _storedItemsCache[key] = List<XtreamItem>.from(loaded);
+    return loaded;
   } catch (_) {
     return <XtreamItem>[];
   }
 }
 
 Future<void> _saveStoredItems(String key, List<XtreamItem> items) async {
+  _storedItemsCache[key] = List<XtreamItem>.from(items);
   final prefs = await SharedPreferences.getInstance();
   await prefs.setStringList(
       key, items.map((e) => jsonEncode(e.toJson())).toList());
@@ -6727,21 +7075,22 @@ void _playXtream(
 Widget _posterImage(String url, IconData fallback) {
   if (url.isEmpty) {
     return Container(
-      color: const Color(0xFF1E293B),
+      color: const Color(0xFF211B12),
       child: Icon(fallback, size: 44, color: Colors.white38),
     );
   }
   return Image.network(
     url,
     fit: BoxFit.cover,
+    gaplessPlayback: true,
     cacheWidth: legacyCacheWidth(240),
     filterQuality: FilterQuality.low,
     errorBuilder: (_, __, ___) => Container(
-      color: const Color(0xFF1E293B),
+      color: const Color(0xFF211B12),
       child: Icon(fallback, size: 44, color: Colors.white38),
     ),
     loadingBuilder: (context, child, progress) =>
-        progress == null ? child : Container(color: const Color(0xFF1E293B)),
+        progress == null ? child : Container(color: const Color(0xFF211B12)),
   );
 }
 
@@ -6810,7 +7159,7 @@ class _IptvHomeState extends State<_IptvHome> {
                   const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
         ),
         SizedBox(
-          height: 168,
+          height: _Screen.of(context).isPhone ? 176 : 208,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -6818,9 +7167,11 @@ class _IptvHomeState extends State<_IptvHome> {
             itemBuilder: (context, i) {
               final item = items[i];
               return SizedBox(
-                width: 112,
-                child: Card(
-                  color: const Color(0xFF16213A),
+                width: _Screen.of(context).isPhone ? 118 : 146,
+                child: _FocusRing(
+                  radius: 14,
+                  child: Card(
+                  color: kLuxSurface,
                   clipBehavior: Clip.antiAlias,
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
@@ -6849,6 +7200,7 @@ class _IptvHomeState extends State<_IptvHome> {
                         ),
                       ],
                     ),
+                  ),
                   ),
                 ),
               );
@@ -6882,12 +7234,19 @@ class _IptvHomeState extends State<_IptvHome> {
     final cats = widget.kidsOn
         ? _liveCats.where((c) => _isKidsText(c.name)).toList()
         : _liveCats;
+    final screen = _Screen.of(context);
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
+        cacheExtent: legacyDeviceActive ? 240 : 480,
         children: [
+          _LuxuryHeader(
+            subtitle: widget.kidsOn
+                ? 'وضع الأطفال 🧒'
+                : 'قنواتك وأفلامك ومسلسلاتك في مكان واحد',
+          ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+            padding: EdgeInsets.fromLTRB(screen.pad, 14, screen.pad, 4),
             child: Text(
               widget.kidsOn ? 'أهلًا بيك 🧒' : 'أهلًا يا مدير 👋',
               style:
@@ -7051,11 +7410,17 @@ class _CatalogSectionState extends State<_CatalogSection> {
         for (final c in cats)
           c.id: c.name.replaceFirst(RegExp(r'^📂\s*'), ''),
       };
-      items = items
-          .map((e) => e.groupName.isNotEmpty
-              ? e
-              : e.withGroup(catNames[e.categoryId] ?? 'قنوات'))
-          .toList();
+      // تعبئة اسم المجموعة في نفس القائمة من غير نسخ كل العناصر.
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].groupName.isEmpty) {
+          items[i] =
+              items[i].withGroup(catNames[items[i].categoryId] ?? 'قنوات');
+        }
+        if (i % 8000 == 7999) {
+          await Future<void>.delayed(Duration.zero);
+          if (!mounted) return;
+        }
+      }
       if (items.isEmpty && xtError != null) throw xtError;
       if (!mounted) return;
       if (widget.kidsOn) {
@@ -7067,8 +7432,11 @@ class _CatalogSectionState extends State<_CatalogSection> {
                 kidCatIds.contains(e.categoryId) || _isKidsText(e.name))
             .toList();
       }
-      _searchIndex = items.map((e) => e.name.toLowerCase()).toList();
+      // فهرس البحث بيتبني على دفعات في الخلفية عشان ما يجمّدش
+      // الواجهة مع قوائم ضخمة؛ البحث شغال قبل ما يكمل (fallback).
+      _searchIndex = List<String>.filled(items.length, '');
       _visibleCache = null;
+      unawaited(_buildSearchIndex(items));
       setState(() {
         _cats = cats;
         _items = items;
@@ -7088,6 +7456,17 @@ class _CatalogSectionState extends State<_CatalogSection> {
     }
   }
 
+  Future<void> _buildSearchIndex(List<XtreamItem> items) async {
+    for (var i = 0; i < items.length; i++) {
+      if (!mounted || !identical(items, _items)) return;
+      _searchIndex[i] = items[i].name.toLowerCase();
+      if (i % 8000 == 7999) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+    _visibleCache = null;
+  }
+
   List<XtreamItem> get _visible {
     final q = _query.trim().toLowerCase();
     final key = '$_catId|$q|${_items.length}';
@@ -7098,7 +7477,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
       final e = _items[i];
       if (_catId.isNotEmpty && e.categoryId != _catId) continue;
       if (q.isNotEmpty &&
-          !(i < _searchIndex.length
+          !(i < _searchIndex.length && _searchIndex[i].isNotEmpty
               ? _searchIndex[i].contains(q)
               : e.name.toLowerCase().contains(q))) {
         continue;
@@ -7224,13 +7603,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
   @override
   Widget build(BuildContext context) {
     final visible = _visible;
-    final width = MediaQuery.of(context).size.width;
+    final screen = _Screen.of(context);
     final isLive = widget.type == 'live';
-    final columns = gridColumns(width > 1600
-        ? 9
-        : (width > 1300
-            ? 8
-            : (width > 1100 ? 6 : (width > 700 ? 5 : (width > 450 ? 4 : 3)))));
     return Column(
       children: [
         Padding(
@@ -7251,7 +7625,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
                     hintText: 'دوّر في ${widget.title}…',
                     prefixIcon: const Icon(Icons.search),
                     filled: true,
-                    fillColor: const Color(0xFF16213A),
+                    fillColor: kLuxSurface,
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(16),
                       borderSide: BorderSide.none,
@@ -7354,10 +7728,13 @@ class _CatalogSectionState extends State<_CatalogSection> {
                               style: TextStyle(color: Colors.white60)),
                         )
                       : GridView.builder(
-                          padding: const EdgeInsets.all(14),
+                          padding: EdgeInsets.all(screen.pad),
+                          cacheExtent: legacyDeviceActive ? 240 : 560,
                           gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: columns,
+                              SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: isLive
+                                ? screen.cardMaxWidth * 0.92
+                                : screen.cardMaxWidth * 0.82,
                             mainAxisSpacing: 12,
                             crossAxisSpacing: 12,
                             childAspectRatio: isLive ? 0.92 : 0.62,
@@ -7366,8 +7743,10 @@ class _CatalogSectionState extends State<_CatalogSection> {
                           itemBuilder: (context, i) {
                             final item = visible[i];
                             final fav = _favKeys.contains(item.favKey);
-                            return Card(
-                              color: const Color(0xFF16213A),
+                            return _FocusRing(
+                              radius: 14,
+                              child: Card(
+                              color: kLuxSurface,
                               clipBehavior: Clip.antiAlias,
                               shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(14)),
@@ -7463,6 +7842,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
                                   ],
                                 ),
                               ),
+                              ),
                             );
                           },
                         ),
@@ -7500,7 +7880,7 @@ class _EpgPageState extends State<_EpgPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: const Text('دليل البرامج EPG 🗓️'),
       ),
       body: ListView.builder(
@@ -7508,7 +7888,7 @@ class _EpgPageState extends State<_EpgPage> {
         itemBuilder: (context, i) {
           final ch = widget.channels[i];
           return Card(
-            color: const Color(0xFF16213A),
+            color: kLuxSurface,
             margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             child: ListTile(
               leading: SizedBox(
@@ -7587,7 +7967,7 @@ class _MovieDetailPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: const Text('فيلم 🎬'),
       ),
       body: ListView(
@@ -7603,7 +7983,7 @@ class _MovieDetailPage extends StatelessWidget {
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Color(0xFF0B1220)],
+                      colors: [Colors.transparent, kLuxBg],
                     ),
                   ),
                 ),
@@ -7788,7 +8168,7 @@ class _SeriesDetailPageState extends State<_SeriesDetailPage> {
     final episodes = _seasons[_season] ?? <Map<String, dynamic>>[];
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: const Text('مسلسل 📺'),
         actions: [
           IconButton(
@@ -7821,7 +8201,7 @@ class _SeriesDetailPageState extends State<_SeriesDetailPage> {
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Color(0xFF0B1220)],
+                      colors: [Colors.transparent, kLuxBg],
                     ),
                   ),
                 ),
@@ -8044,7 +8424,7 @@ class _MediaSectionState extends State<_MediaSection> {
           decoration: InputDecoration(
             hintText: 'https://…/video.mp4',
             filled: true,
-            fillColor: const Color(0xFF16213A),
+            fillColor: kLuxSurface,
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(16),
               borderSide: BorderSide.none,
@@ -8064,7 +8444,7 @@ class _MediaSectionState extends State<_MediaSection> {
           const SizedBox(height: 8),
           for (final r in _recent)
             Card(
-              color: const Color(0xFF16213A),
+              color: kLuxSurface,
               child: ListTile(
                 leading: const Icon(Icons.play_circle_fill,
                     color: Color(0xFF22C55E)),
@@ -8152,7 +8532,7 @@ class _FavoritesSectionState extends State<_FavoritesSection> {
         itemBuilder: (context, i) {
           final item = _favs[i];
           return Card(
-            color: const Color(0xFF16213A),
+            color: kLuxSurface,
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(14)),
@@ -8230,6 +8610,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  DateTime _lastSliderRevision = DateTime.fromMillisecondsSinceEpoch(0);
   List<XtreamAccount> _accounts = <XtreamAccount>[];
   String? _activeAccountId;
   List<M3uListEntry> _lists = <M3uListEntry>[];
@@ -8721,7 +9102,7 @@ class _SettingsPageState extends State<SettingsPage> {
   // ---------- أجزاء الشاشة ----------
   Widget _section(String title, List<Widget> children) {
     return Card(
-      color: const Color(0xFF16213A),
+      color: kLuxSurface,
       margin: const EdgeInsets.only(bottom: 14),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: Padding(
@@ -8827,7 +9208,14 @@ class _SettingsPageState extends State<SettingsPage> {
             max: max,
             onChanged: (v) {
               onChanged(v);
-              AppSettings.revision.value++;
+              // إشعار إعادة البناء بمهلة: السلايدر ما يعيدش بناء
+              // البرنامج كله مع كل حركة صغيرة.
+              final now = DateTime.now();
+              if (now.difference(_lastSliderRevision).inMilliseconds >=
+                  90) {
+                _lastSliderRevision = now;
+                AppSettings.revision.value++;
+              }
               setState(() {});
             },
             onChangeEnd: (_) => _set.save(),
@@ -8880,7 +9268,7 @@ class _SettingsPageState extends State<SettingsPage> {
         kEmbeddedChannels.where((c) => c.playable).length;
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B1220),
+        backgroundColor: kLuxBg,
         title: const Text('الإعدادات ⚙️'),
       ),
       body: _loading
@@ -9281,7 +9669,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       const SizedBox(height: 8),
                       const LinearProgressIndicator(
                         color: Color(0xFF22C55E),
-                        backgroundColor: Color(0xFF0B1220),
+                        backgroundColor: kLuxBg,
                       ),
                     ],
                     const SizedBox(height: 8),
