@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'package:file_picker/file_picker.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'package:flutter/foundation.dart';
@@ -30,7 +31,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.6.9+26';
+const String kAppVersion = '1.7.0+27';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -1930,6 +1931,449 @@ ThemeData _appTheme(String name, bool tvMode) {
   );
 }
 
+
+// ===== ريموت Smakovic TV (مخصوص للبرنامج بس) =====
+// الشاشة الكبيرة/الويندوز/التابلت تستقبل، والموبايل يتحكم بطريقتين:
+// 1) نفس الواي فاي: سيرفر محلي صغير جوه البرنامج + PIN من ٤ أرقام.
+// 2) عن طريق النت من أي مكان: كود اقتران سري طويل، والأوامر بتمر
+//    عبر وسيط مجاني (ntfy.sh) من غير حساب ولا تكلفة ولا سيرفر خاص.
+// الريموت بيتحكم في Smakovic TV بس، مش في الجهاز ولا برامج تانية.
+// اللي بيمر عبر الوسيط: الأوامر وأسماء القنوات بس، أبدًا روابط البث
+// ولا بيانات الاشتراك. كود الاقتران سرّي: اللي معاه الكود يقدر
+// يتحكم في البرنامج، فما يتبعتش لحد غريب.
+
+abstract class RemoteTarget {
+  Map<String, dynamic> remoteState();
+  List<Map<String, dynamic>> remoteChannels(String query);
+  Future<bool> remoteCommand(String cmd, Object? arg);
+}
+
+class RemoteHub {
+  static final RemoteHub instance = RemoteHub._();
+  RemoteHub._();
+
+  static const int kLanPort = 47831;
+  static const String kDefaultRelay = 'https://ntfy.sh';
+
+  final ValueNotifier<int> revision = ValueNotifier<int>(0);
+  final List<RemoteTarget> _targets = <RemoteTarget>[];
+
+  // --- الواي فاي المحلي ---
+  HttpServer? _server;
+  String lanPin = '';
+  int lanPort = kLanPort;
+  List<String> lanAddresses = <String>[];
+  DateTime? lanLastSeen;
+
+  // --- النت (وسيط مجاني) ---
+  bool netOn = false;
+  String pairCode = '';
+  String relayUrl = kDefaultRelay;
+  DateTime? netLastSeen;
+  HttpClient? _netClient;
+  StreamSubscription<String>? _netSub;
+  Timer? _netReconnect;
+  final Set<String> _seenCmdIds = <String>{};
+
+  bool get lanOn => _server != null;
+  RemoteTarget? get _target => _targets.isEmpty ? null : _targets.last;
+
+  void _bump() => revision.value++;
+
+  void register(RemoteTarget t) {
+    _targets.remove(t);
+    _targets.add(t);
+  }
+
+  void unregister(RemoteTarget t) => _targets.remove(t);
+
+  Map<String, dynamic> _state() {
+    final t = _target;
+    if (t == null) {
+      return <String, dynamic>{
+        'app': 'Smakovic TV',
+        'inPlayer': false,
+        'playing': false,
+        'channel': '',
+        'volume': 1.0,
+        'muted': false,
+        'fullscreen': false,
+        'count': 0,
+      };
+    }
+    return t.remoteState();
+  }
+
+  List<Map<String, dynamic>> _channels(String q) =>
+      _target?.remoteChannels(q) ?? const <Map<String, dynamic>>[];
+
+  Future<bool> _command(String cmd, Object? arg) async {
+    final t = _target;
+    if (t == null) return false;
+    try {
+      return await t.remoteCommand(cmd, arg);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ---------- الواي فاي المحلي ----------
+  Future<String?> startLan() async {
+    if (_server != null) return null;
+    final rnd = Random.secure();
+    lanPin = (1000 + rnd.nextInt(9000)).toString();
+    Object? lastError;
+    for (var p = kLanPort; p < kLanPort + 10; p++) {
+      try {
+        _server = await HttpServer.bind(InternetAddress.anyIPv4, p);
+        lanPort = p;
+        break;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (_server == null) {
+      return 'ما قدرناش نفتح الريموت المحلي: $lastError';
+    }
+    lanAddresses = await _localAddresses();
+    _server!.listen(_handleLan, onError: (_) {});
+    _bump();
+    return null;
+  }
+
+  Future<void> stopLan() async {
+    final s = _server;
+    _server = null;
+    lanPin = '';
+    lanAddresses = <String>[];
+    await s?.close(force: true);
+    _bump();
+  }
+
+  Future<List<String>> _localAddresses() async {
+    final out = <String>[];
+    try {
+      final ifs = await NetworkInterface.list(
+          type: InternetAddressType.IPv4, includeLoopback: false);
+      for (final i in ifs) {
+        for (final a in i.addresses) {
+          if (!a.isLoopback && !out.contains(a.address)) out.add(a.address);
+        }
+      }
+    } catch (_) {}
+    // عناوين الشبكة المنزلية المعتادة الأول.
+    out.sort((a, b) {
+      int score(String s) => s.startsWith('192.168.')
+          ? 0
+          : s.startsWith('10.')
+              ? 1
+              : s.startsWith('172.')
+                  ? 2
+                  : 3;
+      return score(a).compareTo(score(b));
+    });
+    return out;
+  }
+
+  Future<void> _handleLan(HttpRequest req) async {
+    final res = req.response;
+    res.headers.set('Access-Control-Allow-Origin', '*');
+    res.headers.set('Access-Control-Allow-Headers', 'Content-Type');
+    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    try {
+      if (req.method == 'OPTIONS') {
+        res.statusCode = 204;
+        await res.close();
+        return;
+      }
+      final path = req.uri.path;
+      if (path == '/' || path == '/index.html') {
+        res.headers.contentType = ContentType.html;
+        res.write(_remoteHtmlPage);
+        await res.close();
+        return;
+      }
+      if (!path.startsWith('/api/')) {
+        res.statusCode = 404;
+        await res.close();
+        return;
+      }
+      if (req.uri.queryParameters['pin'] != lanPin) {
+        res.statusCode = 403;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode(<String, dynamic>{'ok': false, 'error': 'pin'}));
+        await res.close();
+        return;
+      }
+      lanLastSeen = DateTime.now();
+      _bump();
+      res.headers.contentType = ContentType.json;
+      if (path == '/api/state') {
+        res.write(jsonEncode(<String, dynamic>{'ok': true, ..._state()}));
+      } else if (path == '/api/channels') {
+        res.write(jsonEncode(<String, dynamic>{
+          'ok': true,
+          'items': _channels(req.uri.queryParameters['q'] ?? ''),
+        }));
+      } else if (path == '/api/cmd' && req.method == 'POST') {
+        final body = await utf8.decoder.bind(req).join();
+        final m = jsonDecode(body) as Map<String, dynamic>;
+        final ok = await _command((m['cmd'] ?? '').toString(), m['arg']);
+        res.write(jsonEncode(
+            <String, dynamic>{'ok': ok, ..._state()}));
+      } else {
+        res.statusCode = 404;
+        res.write(jsonEncode(<String, dynamic>{'ok': false}));
+      }
+      await res.close();
+    } catch (_) {
+      try {
+        res.statusCode = 500;
+        await res.close();
+      } catch (_) {}
+    }
+  }
+
+  // ---------- النت عبر وسيط مجاني ----------
+  static String normalizePairCode(String raw) =>
+      raw.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+  static String formatPairCode(String code) {
+    final c = normalizePairCode(code);
+    final parts = <String>[];
+    for (var i = 0; i < c.length; i += 4) {
+      parts.add(c.substring(i, i + 4 > c.length ? c.length : i + 4));
+    }
+    return parts.join('-').toUpperCase();
+  }
+
+  String get _cmdTopic => 'smakovic-tv-${normalizePairCode(pairCode)}-cmd';
+  String get _stateTopic =>
+      'smakovic-tv-${normalizePairCode(pairCode)}-state';
+
+  Future<String> ensurePairCode() async {
+    if (normalizePairCode(pairCode).length >= 24) return pairCode;
+    final prefs = await SharedPreferences.getInstance();
+    var saved = prefs.getString('remote_pair_code') ?? '';
+    if (normalizePairCode(saved).length < 24) {
+      final rnd = Random.secure();
+      final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
+      saved = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      await prefs.setString('remote_pair_code', saved);
+    }
+    pairCode = saved;
+    relayUrl = prefs.getString('remote_relay_url') ?? kDefaultRelay;
+    return pairCode;
+  }
+
+  Future<String> newPairCode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final rnd = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
+    pairCode =
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await prefs.setString('remote_pair_code', pairCode);
+    if (netOn) {
+      await stopNet();
+      await startNet();
+    }
+    _bump();
+    return pairCode;
+  }
+
+  Future<String?> startNet() async {
+    if (netOn) return null;
+    await ensurePairCode();
+    netOn = true;
+    _bump();
+    unawaited(_netListenLoop());
+    unawaited(_netPublishState());
+    return null;
+  }
+
+  Future<void> stopNet() async {
+    netOn = false;
+    _netReconnect?.cancel();
+    await _netSub?.cancel();
+    _netSub = null;
+    _netClient?.close(force: true);
+    _netClient = null;
+    _bump();
+  }
+
+  Future<void> _netListenLoop() async {
+    while (netOn) {
+      try {
+        _netClient?.close(force: true);
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 15);
+        _netClient = client;
+        final since = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final uri = Uri.parse(
+            '$relayUrl/$_cmdTopic/json?since=$since');
+        final req = await client.getUrl(uri);
+        req.headers.set('Accept', 'application/x-ndjson');
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        if (res.statusCode != 200) {
+          throw HttpException('relay ${res.statusCode}');
+        }
+        await for (final line in res
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())) {
+          if (!netOn) break;
+          if (line.trim().isEmpty) continue;
+          Map<String, dynamic> ev;
+          try {
+            ev = jsonDecode(line) as Map<String, dynamic>;
+          } catch (_) {
+            continue;
+          }
+          if (ev['event'] != 'message') continue;
+          final msg = (ev['message'] ?? '').toString();
+          Map<String, dynamic> m;
+          try {
+            m = jsonDecode(msg) as Map<String, dynamic>;
+          } catch (_) {
+            continue;
+          }
+          final id = (m['id'] ?? '').toString();
+          if (id.isNotEmpty) {
+            if (_seenCmdIds.contains(id)) continue;
+            _seenCmdIds.add(id);
+            if (_seenCmdIds.length > 200) {
+              _seenCmdIds.remove(_seenCmdIds.first);
+            }
+          }
+          netLastSeen = DateTime.now();
+          _bump();
+          final cmd = (m['cmd'] ?? '').toString();
+          if (cmd == 'channels') {
+            await _netPublish(<String, dynamic>{
+              'type': 'channels',
+              'reqId': m['reqId'],
+              'items': _channels((m['arg'] ?? '').toString()),
+            });
+          } else if (cmd == 'state') {
+            await _netPublishState(reqId: m['reqId']);
+          } else {
+            await _command(cmd, m['arg']);
+            await _netPublishState(reqId: m['reqId']);
+          }
+        }
+      } catch (_) {
+        // الوسيط وقع أو النت قطع: نعيد المحاولة بهدوء.
+      }
+      if (!netOn) break;
+      await Future<void>.delayed(const Duration(seconds: 5));
+    }
+  }
+
+  Future<void> _netPublishState({Object? reqId}) =>
+      _netPublish(<String, dynamic>{
+        'type': 'state',
+        'reqId': reqId,
+        ..._state(),
+      });
+
+  Future<void> _netPublish(Map<String, dynamic> payload) async {
+    if (!netOn) return;
+    // الوسيط المجاني بيقبل رسالة لحد ٤ كيلوبايت: نقص قائمة القنوات
+    // لحد ما تناسب، بدل ما الرسالة تترفض كلها.
+    if (payload['items'] is List) {
+      final items = List<dynamic>.from(payload['items'] as List);
+      while (items.length > 5 &&
+          utf8.encode(jsonEncode(<String, dynamic>{
+                ...payload,
+                'items': items,
+              })).length >
+              3500) {
+        items.removeLast();
+      }
+      payload = <String, dynamic>{...payload, 'items': items};
+    }
+    try {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
+      final req =
+          await client.postUrl(Uri.parse('$relayUrl/$_stateTopic'));
+      req.headers.set('Cache', 'no');
+      req.headers.set('Priority', 'min');
+      req.headers.set('Firebase', 'no');
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(payload));
+      final res = await req.close().timeout(const Duration(seconds: 15));
+      await res.drain<void>();
+      client.close(force: true);
+    } catch (_) {}
+  }
+}
+
+/// صفحة ريموت بسيطة تتفتح من متصفح الموبايل على نفس الواي فاي
+/// (بديل سريع لو البرنامج مش متثبت على الموبايل). مخصوصة
+/// للتحكم في Smakovic TV بس.
+const String _remoteHtmlPage = r'''<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ريموت Smakovic TV</title>
+<style>
+body{background:#070604;color:#fff;font-family:sans-serif;margin:0;padding:16px;text-align:center}
+h1{color:#D4AF37;font-size:22px} .now{color:#F3D27A;min-height:24px;margin:8px}
+button{background:#17130C;color:#fff;border:1px solid #D4AF37;border-radius:14px;
+padding:16px;font-size:18px;margin:5px;min-width:76px;cursor:pointer}
+button:active{background:#3A2E14}
+input{background:#17130C;color:#fff;border:1px solid #3A2E14;border-radius:12px;
+padding:12px;font-size:17px;margin:5px;width:80%;max-width:340px;text-align:center}
+.ch{display:block;width:92%;max-width:440px;margin:6px auto;text-align:right;font-size:16px}
+</style></head><body>
+<h1>📺 ريموت Smakovic TV</h1>
+<div><input id="pin" inputmode="numeric" placeholder="رقم PIN من الشاشة"></div>
+<div class="now" id="now">اكتب الـPIN ودوس أي زرار</div>
+<div>
+<button onclick="cmd('prev')">⏮️ قناة -</button>
+<button onclick="cmd('toggle')">⏯️</button>
+<button onclick="cmd('next')">قناة + ⏭️</button>
+</div><div>
+<button onclick="cmd('volDown')">🔉</button>
+<button onclick="cmd('mute')">🔇</button>
+<button onclick="cmd('volUp')">🔊</button>
+<button onclick="cmd('fullscreen')">⛶ ملء الشاشة</button>
+</div>
+<div><input id="q" placeholder="دوّر على قناة…" oninput="search()"></div>
+<div id="list"></div>
+<script>
+function pin(){return document.getElementById('pin').value.trim();}
+async function cmd(c,arg){
+  try{
+    var r=await fetch('/api/cmd?pin='+encodeURIComponent(pin()),
+      {method:'POST',headers:{'Content-Type':'application/json'},
+       body:JSON.stringify({cmd:c,arg:arg})});
+    var j=await r.json();
+    document.getElementById('now').textContent =
+      r.ok&&j.ok ? ('📺 '+(j.channel||'—')) : 'الـPIN غلط أو الشاشة مش جاهزة';
+  }catch(e){document.getElementById('now').textContent='مش عارف أوصل للشاشة';}
+}
+var t=null;
+function search(){
+  clearTimeout(t);
+  t=setTimeout(async function(){
+    try{
+      var q=document.getElementById('q').value;
+      var r=await fetch('/api/channels?pin='+encodeURIComponent(pin())+
+        '&q='+encodeURIComponent(q));
+      var j=await r.json();
+      var box=document.getElementById('list'); box.innerHTML='';
+      (j.items||[]).forEach(function(it){
+        var b=document.createElement('button'); b.className='ch';
+        b.textContent=it.name+(it.group?' • '+it.group:'');
+        b.onclick=function(){cmd('select',it.id);};
+        box.appendChild(b);
+      });
+    }catch(e){}
+  },300);
+}
+</script></body></html>''';
+
+
 class SmakovicTvApp extends StatelessWidget {
   const SmakovicTvApp({super.key});
   @override
@@ -1969,7 +2413,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> implements RemoteTarget {
   String _category = 'شغالة الآن ▶️';
   String _query = '';
   Set<String> _favorites = <String>{};
@@ -2011,6 +2455,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    RemoteHub.instance.register(this);
     if (!kIsWeb && Platform.isAndroid) {
       _kOpenFileChannel.setMethodCallHandler(_onOpenFileCall);
     }
@@ -2083,6 +2528,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    RemoteHub.instance.unregister(this);
     SignalChecker.revision.removeListener(_onSignalChanged);
     _signalRefresh?.cancel();
     if (!kIsWeb && Platform.isAndroid) {
@@ -2687,6 +3133,65 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() {});
   }
 
+
+  // ----- ريموت الموبايل: الشاشة الرئيسية هدف احتياطي -----
+  List<Channel> get _remoteList =>
+      _allChannels.where((c) => c.playable && c.kind == 'live').toList();
+
+  @override
+  Map<String, dynamic> remoteState() => <String, dynamic>{
+        'app': 'Smakovic TV',
+        'inPlayer': false,
+        'playing': false,
+        'channel': '',
+        'volume': 1.0,
+        'muted': false,
+        'fullscreen': false,
+        'count': _remoteList.length,
+      };
+
+  @override
+  List<Map<String, dynamic>> remoteChannels(String query) {
+    final q = query.trim().toLowerCase();
+    final list = _remoteList;
+    final out = <Map<String, dynamic>>[];
+    for (var i = 0; i < list.length && out.length < 100; i++) {
+      final c = list[i];
+      if (q.isEmpty ||
+          c.name.toLowerCase().contains(q) ||
+          c.category.toLowerCase().contains(q)) {
+        out.add(<String, dynamic>{
+          'id': i,
+          'name': c.name,
+          'group': c.category,
+          'current': false,
+        });
+      }
+    }
+    return out;
+  }
+
+  @override
+  Future<bool> remoteCommand(String cmd, Object? arg) async {
+    if (!mounted) return false;
+    final list = _remoteList;
+    if (list.isEmpty) return false;
+    switch (cmd) {
+      case 'select':
+        final i = arg is num ? arg.toInt() : int.tryParse('$arg') ?? -1;
+        if (i < 0 || i >= list.length) return false;
+        _open(list[i]);
+        return true;
+      case 'next':
+      case 'toggle':
+      case 'play':
+        _open(list.first);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   void _open(Channel ch) {
     if (ch.playable) {
       // قائمة التنقل جوه المشغل: القنوات الشغالة الظاهرة دلوقتي بنفس ترتيبها،
@@ -2881,6 +3386,15 @@ class _HomePageState extends State<HomePage> {
                         tooltip: 'قوائم M3U / M3U8 بتاعتي',
                         onPressed: _openMyList,
                         icon: const Icon(Icons.folder_open, color: kGold),
+                      ),
+                      IconButton(
+                        tooltip: 'ريموت الموبايل 📱',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                              builder: (_) => const RemotePage()),
+                        ),
+                        icon: const Icon(Icons.settings_remote,
+                            color: kGold),
                       ),
                       IconButton(
                         tooltip: 'الإعدادات ⚙️',
@@ -3148,7 +3662,8 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver
+    implements RemoteTarget {
   VideoPlayerController? _controller;
   late Playable _current;
   int _index = 0;
@@ -3192,6 +3707,7 @@ class _PlayerPageState extends State<PlayerPage>
   DateTime? _positionFrozenSince;
   final Stopwatch _startWatch = Stopwatch();
   double _speed = 1.0;
+  double _preMuteVolume = 1.0;
   DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
   bool _resumed = false;
@@ -3247,6 +3763,7 @@ class _PlayerPageState extends State<PlayerPage>
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _panelOpen) setState(() {});
     });
+    RemoteHub.instance.register(this);
     _start(_p.url);
     _loadVariants();
   }
@@ -4360,6 +4877,111 @@ class _PlayerPageState extends State<PlayerPage>
     });
   }
 
+
+  // ----- ريموت الموبايل: المشغل هو الهدف الأساسي -----
+  List<Playable> get _remoteQueue =>
+      _queue.isEmpty ? <Playable>[_p] : _queue;
+
+  @override
+  Map<String, dynamic> remoteState() {
+    final c = _controller;
+    final vol = (c != null && c.value.isInitialized) ? c.value.volume : 1.0;
+    return <String, dynamic>{
+      'app': 'Smakovic TV',
+      'inPlayer': true,
+      'playing': c != null && c.value.isInitialized && c.value.isPlaying,
+      'channel': _p.name,
+      'group': _p.group,
+      'volume': vol,
+      'muted': vol == 0,
+      'fullscreen': _fullscreen,
+      'index': _index,
+      'count': _remoteQueue.length,
+    };
+  }
+
+  @override
+  List<Map<String, dynamic>> remoteChannels(String query) {
+    final q = query.trim().toLowerCase();
+    final list = _remoteQueue;
+    final out = <Map<String, dynamic>>[];
+    for (var i = 0; i < list.length && out.length < 100; i++) {
+      final it = list[i];
+      if (q.isEmpty ||
+          it.name.toLowerCase().contains(q) ||
+          it.group.toLowerCase().contains(q)) {
+        out.add(<String, dynamic>{
+          'id': i,
+          'name': it.name,
+          'group': it.group,
+          'current': i == _index,
+        });
+      }
+    }
+    return out;
+  }
+
+  @override
+  Future<bool> remoteCommand(String cmd, Object? arg) async {
+    if (!mounted) return false;
+    final c = _controller;
+    switch (cmd) {
+      case 'next':
+        _switchChannel(1);
+        return _hasQueue;
+      case 'prev':
+        _switchChannel(-1);
+        return _hasQueue;
+      case 'select':
+        final i = arg is num ? arg.toInt() : int.tryParse('$arg') ?? -1;
+        if (i < 0 || i >= _remoteQueue.length) return false;
+        if (_hasQueue) {
+          _switchToIndex(i);
+          return true;
+        }
+        return i == 0;
+      case 'toggle':
+        await _togglePlayPause();
+        return true;
+      case 'play':
+        if (c != null && c.value.isInitialized && !c.value.isPlaying) {
+          await _togglePlayPause();
+        }
+        return true;
+      case 'pause':
+        if (c != null && c.value.isInitialized && c.value.isPlaying) {
+          await _togglePlayPause();
+        }
+        return true;
+      case 'volUp':
+      case 'volDown':
+        if (c == null || !c.value.isInitialized) return false;
+        final d = cmd == 'volUp' ? 0.1 : -0.1;
+        await c.setVolume((c.value.volume + d).clamp(0.0, 1.0));
+        if (mounted) setState(() {});
+        _showToast('الصوت ${(c.value.volume * 100).round()}% 🔊');
+        return true;
+      case 'mute':
+        if (c == null || !c.value.isInitialized) return false;
+        if (c.value.volume == 0) {
+          await c.setVolume(_preMuteVolume <= 0 ? 1.0 : _preMuteVolume);
+        } else {
+          _preMuteVolume = c.value.volume;
+          await c.setVolume(0);
+        }
+        if (mounted) setState(() {});
+        return true;
+      case 'fullscreen':
+        await _toggleFullscreen();
+        return true;
+      case 'back':
+        Navigator.of(context).maybePop();
+        return true;
+      default:
+        return false;
+    }
+  }
+
   Future<void> _togglePlayPause() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
@@ -4510,6 +5132,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   @override
   void dispose() {
+    RemoteHub.instance.unregister(this);
     _session++;
     _hideTimer?.cancel();
     _watchdog?.cancel();
@@ -11095,3 +11718,691 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 }
+
+
+// ===== شاشة الريموت 📱 =====
+// الشاشة دي تستقبل التحكم، أو الموبايل ده يبقى ريموت لشاشة تانية
+// عليها Smakovic TV: على نفس الواي فاي برقم PIN، أو عن طريق النت
+// من أي مكان بكود اقتران سري طويل.
+class RemotePage extends StatefulWidget {
+  const RemotePage({super.key});
+  @override
+  State<RemotePage> createState() => _RemotePageState();
+}
+
+class _RemotePageState extends State<RemotePage> {
+  final RemoteHub _hub = RemoteHub.instance;
+  final TextEditingController _ip = TextEditingController();
+  final TextEditingController _pin = TextEditingController();
+  final TextEditingController _pair = TextEditingController();
+  final TextEditingController _search = TextEditingController();
+
+  // وضع الموبايل كريموت
+  String _mode = 'net'; // net | lan
+  bool _connected = false;
+  bool _busy = false;
+  String? _error;
+  Map<String, dynamic> _state = <String, dynamic>{};
+  List<Map<String, dynamic>> _results = <Map<String, dynamic>>[];
+  Timer? _poll;
+  Timer? _searchDebounce;
+  HttpClient? _netClient;
+  StreamSubscription<String>? _netSub;
+  int _reqSeq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _hub.revision.addListener(_onHub);
+    unawaited(_hub.ensurePairCode().then((_) {
+      if (mounted) setState(() {});
+    }));
+    unawaited(SharedPreferences.getInstance().then((p) {
+      final ip = p.getString('remote_last_ip') ?? '';
+      if (ip.isNotEmpty && mounted) _ip.text = ip;
+    }));
+  }
+
+  void _onHub() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _hub.revision.removeListener(_onHub);
+    _poll?.cancel();
+    _searchDebounce?.cancel();
+    unawaited(_netSub?.cancel() ?? Future<void>.value());
+    _netClient?.close(force: true);
+    _ip.dispose();
+    _pin.dispose();
+    _pair.dispose();
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  // ---------- عميل الواي فاي المحلي ----------
+  String get _lanBase {
+    var host = _ip.text.trim();
+    host = host.replaceAll('http://', '').replaceAll('https://', '');
+    host = host.split('/').first;
+    if (!host.contains(':')) host = '$host:${RemoteHub.kLanPort}';
+    return 'http://$host';
+  }
+
+  Future<Map<String, dynamic>?> _lanGet(String path) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final uri = Uri.parse('$_lanBase$path')
+          .replace(queryParameters: <String, String>{
+        ...Uri.parse('$_lanBase$path').queryParameters,
+        'pin': _pin.text.trim(),
+      });
+      final req = await client.getUrl(uri);
+      final res = await req.close().timeout(const Duration(seconds: 6));
+      final body = await utf8.decoder.bind(res).join();
+      if (res.statusCode != 200) return null;
+      return jsonDecode(body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _lanCmd(String cmd, Object? arg) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final uri = Uri.parse('$_lanBase/api/cmd').replace(
+          queryParameters: <String, String>{'pin': _pin.text.trim()});
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(<String, dynamic>{'cmd': cmd, 'arg': arg}));
+      final res = await req.close().timeout(const Duration(seconds: 6));
+      final body = await utf8.decoder.bind(res).join();
+      if (res.statusCode != 200) return null;
+      return jsonDecode(body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  // ---------- عميل النت (وسيط مجاني) ----------
+  String get _pairNorm => RemoteHub.normalizePairCode(_pair.text);
+  String get _cmdTopic => 'smakovic-tv-$_pairNorm-cmd';
+  String get _stateTopic => 'smakovic-tv-$_pairNorm-state';
+
+  Future<bool> _netPublishCmd(String cmd, Object? arg) async {
+    try {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
+      final req = await client
+          .postUrl(Uri.parse('${RemoteHub.kDefaultRelay}/$_cmdTopic'));
+      req.headers.set('Cache', 'no');
+      req.headers.set('Priority', 'min');
+      req.headers.set('Firebase', 'no');
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(<String, dynamic>{
+        'id':
+            '${DateTime.now().microsecondsSinceEpoch}-${_reqSeq++}',
+        'cmd': cmd,
+        'arg': arg,
+        'reqId': _reqSeq,
+      }));
+      final res = await req.close().timeout(const Duration(seconds: 15));
+      await res.drain<void>();
+      client.close(force: true);
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _netListen() async {
+    await _netSub?.cancel();
+    _netClient?.close(force: true);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    _netClient = client;
+    try {
+      final since = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final req = await client.getUrl(Uri.parse(
+          '${RemoteHub.kDefaultRelay}/$_stateTopic/json?since=$since'));
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) throw HttpException('relay');
+      _netSub = res
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+        if (line.trim().isEmpty || !mounted) return;
+        try {
+          final ev = jsonDecode(line) as Map<String, dynamic>;
+          if (ev['event'] != 'message') return;
+          final m =
+              jsonDecode((ev['message'] ?? '').toString())
+                  as Map<String, dynamic>;
+          if (m['type'] == 'channels') {
+            final items = (m['items'] as List? ?? const [])
+                .whereType<Map>()
+                .map((e) => e.cast<String, dynamic>())
+                .toList();
+            setState(() => _results = items);
+          } else if (m['type'] == 'state') {
+            setState(() {
+              _state = m;
+              _connected = true;
+              _error = null;
+            });
+          }
+        } catch (_) {}
+      }, onError: (_) {}, onDone: () {
+        if (mounted && _connected && _mode == 'net') {
+          Future<void>.delayed(const Duration(seconds: 4), () {
+            if (mounted && _mode == 'net') unawaited(_netListen());
+          });
+        }
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error =
+            'مش عارف أوصل عبر النت دلوقتي. اتأكد إن الشاشة مفعّلة ريموت النت وإن الكود صح.');
+      }
+    }
+  }
+
+  // ---------- اتصال وأوامر موحدة ----------
+  Future<void> _connect() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    if (_mode == 'lan') {
+      if (_ip.text.trim().isEmpty || _pin.text.trim().length < 4) {
+        setState(() {
+          _busy = false;
+          _error = 'اكتب عنوان الشاشة ورقم PIN اللي ظاهرين عليها.';
+        });
+        return;
+      }
+      final s = await _lanGet('/api/state');
+      if (!mounted) return;
+      if (s == null || s['ok'] != true) {
+        setState(() {
+          _busy = false;
+          _connected = false;
+          _error =
+              'مش عارف أوصل. اتأكد إن الموبايل والشاشة على نفس الواي فاي، والعنوان والـPIN صح، وريموت الواي فاي مفعّل على الشاشة.';
+        });
+        return;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('remote_last_ip', _ip.text.trim());
+      setState(() {
+        _busy = false;
+        _connected = true;
+        _state = s;
+      });
+      _poll?.cancel();
+      _poll = Timer.periodic(const Duration(seconds: 3), (_) async {
+        final st = await _lanGet('/api/state');
+        if (mounted && st != null && st['ok'] == true) {
+          setState(() => _state = st);
+        }
+      });
+      unawaited(_doSearch(''));
+    } else {
+      if (_pairNorm.length < 24) {
+        setState(() {
+          _busy = false;
+          _error = 'كود الاقتران ناقص. انسخه كامل من الشاشة الكبيرة.';
+        });
+        return;
+      }
+      await _netListen();
+      final ok = await _netPublishCmd('state', null);
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (!ok) {
+        setState(() => _error =
+            'مش عارف أوصل للوسيط المجاني دلوقتي. جرّب تاني أو استخدم ريموت الواي فاي.');
+        return;
+      }
+      // الشاشة هترد بحالتها على قناة الحالة؛ لو ما ردتش يبقى
+      // الكود غلط أو ريموت النت مش مفعّل عليها.
+      Future<void>.delayed(const Duration(seconds: 6), () {
+        if (mounted && !_connected && _mode == 'net') {
+          setState(() => _error =
+              'مفيش رد من الشاشة. اتأكد إن ريموت النت مفعّل عليها وإن كود الاقتران منسوخ صح.');
+        }
+      });
+      unawaited(_doSearch(''));
+    }
+  }
+
+  void _disconnect() {
+    _poll?.cancel();
+    unawaited(_netSub?.cancel() ?? Future<void>.value());
+    _netClient?.close(force: true);
+    setState(() {
+      _connected = false;
+      _state = <String, dynamic>{};
+      _results = <Map<String, dynamic>>[];
+    });
+  }
+
+  Future<void> _send(String cmd, [Object? arg]) async {
+    if (_mode == 'lan') {
+      final s = await _lanCmd(cmd, arg);
+      if (mounted && s != null && s['ok'] == true) {
+        setState(() => _state = s);
+      } else if (mounted) {
+        _snack('الأمر ما وصلش، اتأكد من الاتصال');
+      }
+    } else {
+      final ok = await _netPublishCmd(cmd, arg);
+      if (!ok && mounted) _snack('الأمر ما وصلش، اتأكد من النت');
+    }
+  }
+
+  Future<void> _doSearch(String q) async {
+    if (_mode == 'lan') {
+      final r = await _lanGet(
+          '/api/channels?q=${Uri.encodeQueryComponent(q)}');
+      if (mounted && r != null && r['ok'] == true) {
+        setState(() {
+          _results = (r['items'] as List? ?? const [])
+              .whereType<Map>()
+              .map((e) => e.cast<String, dynamic>())
+              .toList();
+        });
+      }
+    } else {
+      await _netPublishCmd('channels', q);
+    }
+  }
+
+  // ---------- الواجهة ----------
+  Widget _card(String title, List<Widget> children) {
+    return Card(
+      color: kLuxSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: const BorderSide(color: kLuxBorder),
+      ),
+      margin: const EdgeInsets.only(bottom: 14),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title,
+                style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w900,
+                    color: kGoldLight)),
+            const SizedBox(height: 10),
+            ...children,
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _bigBtn(IconData icon, String label, VoidCallback? onTap) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: OutlinedButton(
+          style: OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            side: const BorderSide(color: kGold),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14)),
+          ),
+          onPressed: onTap,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: kGoldLight, size: 28),
+              const SizedBox(height: 4),
+              Text(label, style: const TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _ago(DateTime? t) {
+    if (t == null) return 'لسه مفيش اتصال';
+    final s = DateTime.now().difference(t).inSeconds;
+    if (s < 10) return 'متصل دلوقتي ✅';
+    if (s < 60) return 'آخر أمر من $s ثانية';
+    return 'آخر أمر من ${s ~/ 60} دقيقة';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final playing = _state['playing'] == true;
+    final channel = (_state['channel'] ?? '').toString();
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: kLuxBg,
+        title: const Text('ريموت Smakovic TV 📱'),
+      ),
+      body: _WatermarkBackground(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(14, 14, 14, 28),
+          children: [
+            const Text(
+              'الريموت ده مخصوص لبرنامج Smakovic TV بس: بيتحكم في القناة والصوت والتشغيل جوه البرنامج، مش في الجهاز ولا أي برنامج تاني.',
+              style: TextStyle(color: Colors.white70, height: 1.5),
+            ),
+            const SizedBox(height: 14),
+            // ----- الشاشة دي تستقبل -----
+            _card('الشاشة دي تستقبل التحكم 📺', [
+              const Text(
+                'فعّل على الشاشة الكبيرة أو الويندوز أو التابلت، وبعدين وصّل الموبايل.',
+                style: TextStyle(color: Colors.white60, height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('ريموت النت (من أي مكان) 🌍',
+                    style: TextStyle(fontWeight: FontWeight.w800)),
+                subtitle: Text(_hub.netOn
+                    ? 'شغال • ${_ago(_hub.netLastSeen)}'
+                    : 'مقفول'),
+                value: _hub.netOn,
+                onChanged: (v) async {
+                  if (v) {
+                    await _hub.startNet();
+                  } else {
+                    await _hub.stopNet();
+                  }
+                  if (mounted) setState(() {});
+                },
+              ),
+              if (_hub.pairCode.isNotEmpty) ...[
+                const Text('كود الاقتران السري (انسخه في الموبايل):',
+                    style: TextStyle(color: Colors.white60)),
+                const SizedBox(height: 6),
+                SelectableText(
+                  RemoteHub.formatPairCode(_hub.pairCode),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w900,
+                      color: kGoldLight,
+                      letterSpacing: 1.2),
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(
+                              text: RemoteHub.formatPairCode(
+                                  _hub.pairCode)));
+                          _snack('اتنسخ كود الاقتران ✅');
+                        },
+                        icon: const Icon(Icons.copy),
+                        label: const Text('انسخ الكود'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          await _hub.newPairCode();
+                          if (mounted) setState(() {});
+                          _snack(
+                              'اتعمل كود جديد، الكود القديم ما بقاش شغال');
+                        },
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('كود جديد'),
+                      ),
+                    ),
+                  ],
+                ),
+                const Text(
+                  '⚠️ الكود ده سرّي زي كلمة السر: اللي معاه الكود يقدر يتحكم في البرنامج من أي مكان. ما تبعتوش لحد غريب، ولو شكيت إنه اتعرف اعمل كود جديد.',
+                  style: TextStyle(color: Colors.orangeAccent, height: 1.5),
+                ),
+              ],
+              const Divider(height: 28),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('ريموت الواي فاي (نفس الشبكة) 📶',
+                    style: TextStyle(fontWeight: FontWeight.w800)),
+                subtitle: Text(_hub.lanOn
+                    ? 'شغال • ${_ago(_hub.lanLastSeen)}'
+                    : 'مقفول'),
+                value: _hub.lanOn,
+                onChanged: (v) async {
+                  if (v) {
+                    final err = await _hub.startLan();
+                    if (err != null) _snack(err);
+                  } else {
+                    await _hub.stopLan();
+                  }
+                  if (mounted) setState(() {});
+                },
+              ),
+              if (_hub.lanOn) ...[
+                if (_hub.lanAddresses.isEmpty)
+                  const Text(
+                    'مش لاقي عنوان شبكة للجهاز ده. اتأكد إنه متصل بالواي فاي.',
+                    style: TextStyle(color: Colors.orangeAccent),
+                  )
+                else
+                  for (final a in _hub.lanAddresses)
+                    SelectableText(
+                      'العنوان: $a:${_hub.lanPort}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w800),
+                    ),
+                const SizedBox(height: 6),
+                SelectableText(
+                  'رقم PIN: ${_hub.lanPin}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w900,
+                      color: kGoldLight,
+                      letterSpacing: 3),
+                ),
+                const Text(
+                  'من الموبايل: افتح Smakovic TV ← الريموت ← «الموبايل ده ريموت» ← واي فاي، واكتب العنوان والـPIN. أو افتح العنوان في متصفح الموبايل على نفس الواي فاي. على ويندوز لو سألك الجدار الناري، اسمح للبرنامج على الشبكة الخاصة.',
+                  style: TextStyle(color: Colors.white60, height: 1.5),
+                ),
+              ],
+            ]),
+            // ----- الموبايل ده ريموت -----
+            _card('الموبايل ده ريموت 📱', [
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment<String>(
+                      value: 'net',
+                      icon: Icon(Icons.public),
+                      label: Text('عن طريق النت')),
+                  ButtonSegment<String>(
+                      value: 'lan',
+                      icon: Icon(Icons.wifi),
+                      label: Text('نفس الواي فاي')),
+                ],
+                selected: <String>{_mode},
+                onSelectionChanged: _connected
+                    ? null
+                    : (s) => setState(() {
+                          _mode = s.first;
+                          _error = null;
+                        }),
+              ),
+              const SizedBox(height: 12),
+              if (_mode == 'net')
+                TextField(
+                  controller: _pair,
+                  enabled: !_connected,
+                  decoration: const InputDecoration(
+                    labelText: 'كود الاقتران من الشاشة الكبيرة',
+                    hintText: 'XXXX-XXXX-XXXX-…',
+                    border: OutlineInputBorder(),
+                  ),
+                )
+              else ...[
+                TextField(
+                  controller: _ip,
+                  enabled: !_connected,
+                  keyboardType: TextInputType.url,
+                  decoration: const InputDecoration(
+                    labelText: 'عنوان الشاشة (مثال 192.168.1.20)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _pin,
+                  enabled: !_connected,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'رقم PIN',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (!_connected)
+                FilledButton.icon(
+                  onPressed: _busy ? null : _connect,
+                  icon: _busy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.link),
+                  label: const Text('وصّل'),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: _disconnect,
+                  icon: const Icon(Icons.link_off),
+                  label: const Text('افصل'),
+                ),
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(_error!,
+                    style: const TextStyle(
+                        color: Colors.orangeAccent, height: 1.5)),
+              ],
+              if (_connected) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: kLuxBg,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: kLuxBorder),
+                  ),
+                  child: Text(
+                    channel.isEmpty
+                        ? 'متصل ✅ — اختار قناة من تحت'
+                        : '📺 $channel${playing ? '' : ' ⏸️'}',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w900,
+                        color: kGoldLight),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(children: [
+                  _bigBtn(Icons.skip_previous, 'قناة -',
+                      () => _send('prev')),
+                  _bigBtn(
+                      playing ? Icons.pause : Icons.play_arrow,
+                      playing ? 'إيقاف' : 'تشغيل',
+                      () => _send('toggle')),
+                  _bigBtn(
+                      Icons.skip_next, 'قناة +', () => _send('next')),
+                ]),
+                Row(children: [
+                  _bigBtn(Icons.volume_down, 'صوت -',
+                      () => _send('volDown')),
+                  _bigBtn(
+                      _state['muted'] == true
+                          ? Icons.volume_off
+                          : Icons.volume_mute,
+                      'كتم',
+                      () => _send('mute')),
+                  _bigBtn(Icons.volume_up, 'صوت +',
+                      () => _send('volUp')),
+                  _bigBtn(Icons.fullscreen, 'ملء الشاشة',
+                      () => _send('fullscreen')),
+                ]),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _search,
+                  onChanged: (v) {
+                    _searchDebounce?.cancel();
+                    _searchDebounce =
+                        Timer(const Duration(milliseconds: 350),
+                            () => _doSearch(v.trim()));
+                  },
+                  decoration: const InputDecoration(
+                    labelText: 'دوّر على قناة واختارها من الموبايل 🔍',
+                    prefixIcon: Icon(Icons.search, color: kGold),
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_results.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      'مفيش نتائج لسه. لو الشاشة على القائمة الرئيسية هتظهر قنواتها، ولو قناة شغالة هتظهر قنوات قائمتها.',
+                      style: TextStyle(color: Colors.white54),
+                    ),
+                  )
+                else
+                  for (final it in _results.take(60))
+                    ListTile(
+                      dense: true,
+                      leading: Icon(
+                          it['current'] == true
+                              ? Icons.play_arrow
+                              : Icons.live_tv,
+                          color: kGold),
+                      title: Text((it['name'] ?? '').toString(),
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: (it['group'] ?? '').toString().isEmpty
+                          ? null
+                          : Text((it['group'] ?? '').toString(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
+                      onTap: () => _send('select', it['id']),
+                    ),
+              ],
+            ]),
+            const Text(
+              'حدود ريموت النت بصراحة: الأوامر بتمر عبر وسيط مجاني عام (ntfy.sh) من غير حساب ولا تكلفة، فلو الوسيط وقع أو النت قطع الريموت بيقف لحد ما يرجع، وريموت الواي فاي يفضل شغال في البيت. اللي بيمر عبر الوسيط هو الأوامر وأسماء القنوات بس، مش روابط البث ولا بيانات اشتراكك. الاقتران مرة واحدة بالكود، وبعدها الكود بيتحفظ على الشاشة.',
+              style: TextStyle(color: Colors.white54, height: 1.6),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
