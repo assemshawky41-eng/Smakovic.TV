@@ -3151,6 +3151,17 @@ class _PlayerPageState extends State<PlayerPage>
   String _qualityLabel = 'تلقائي (أعلى جودة)';
   bool _qualityAutoApplied = false;
   bool _playingStarted = false;
+  // علاج التقطيع: عدّ مرات التعليق في نافذة قصيرة، ونزول الجودة
+  // تلقائيًا بدل إعادة التحميل الكاملة كل مرة.
+  VideoPlayerController? _prevController; // آخر صورة ثابتة أثناء التبديل
+  int _variantIndex = -1; // -1 = تلقائي (رابط master)
+  int _stallCount = 0;
+  DateTime? _stallWindowStart;
+  bool _stallCounted = false;
+  bool _gentleTried = false;
+  bool _quietStart = false;
+  Duration _lastPosition = Duration.zero;
+  DateTime? _positionFrozenSince;
   final Stopwatch _startWatch = Stopwatch();
   double _speed = 1.0;
   DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
@@ -3563,13 +3574,17 @@ class _PlayerPageState extends State<PlayerPage>
     Duration? seekTo,
     bool allowAlternate = true,
     bool manual = false,
+    bool quiet = false,
   }) async {
     final session = ++_session;
     if (manual) _reconnectRound = 0;
     _userPaused = false;
+    _quietStart = quiet;
     if (mounted) {
       setState(() {
-        _loading = true;
+        // quiet = إعادة اتصال/نزول جودة والقناة كانت شغالة: ما نغطيش
+        // الصورة بشاشة تحميل كاملة، آخر صورة بتفضل ظاهرة.
+        _loading = !quiet;
         _buffering = true;
         _error = null;
       });
@@ -3605,6 +3620,7 @@ class _PlayerPageState extends State<PlayerPage>
       if (variants.length > 1) {
         _variants = variants;
         _qualityAutoApplied = true;
+        _variantIndex = variants.length - 1;
         _qualityLabel = variants.last.label;
         candidates = <String>[
           variants.last.url,
@@ -3657,6 +3673,7 @@ class _PlayerPageState extends State<PlayerPage>
       setState(() {
         _loading = false;
         _reconnecting = false;
+        _variantIndex = _variants.length - 1;
         _qualityLabel = _variants.last.label;
       });
       _armHide();
@@ -3698,9 +3715,15 @@ class _PlayerPageState extends State<PlayerPage>
           );
     _controller = controller;
     controller.addListener(_onTick);
-    if (old != null) {
+    if (old != null && !identical(old, controller)) {
+      // ما نمسحش المشغل القديم فورًا: آخر صورة منه بتفضل ظاهرة لحد
+      // ما الجديد يجهز، فإعادة الاتصال ما تبقاش شاشة سودا وتحميل كامل.
       old.removeListener(_onTick);
-      unawaited(old.dispose().catchError((_) {}));
+      final stale = _prevController;
+      _prevController = old;
+      if (stale != null && !identical(stale, old)) {
+        unawaited(stale.dispose().catchError((_) {}));
+      }
     }
     try {
       // مهلة البدء: أطول شوية على جهاز قديم في أول محاولة (تحميل
@@ -3740,10 +3763,21 @@ class _PlayerPageState extends State<PlayerPage>
       _playingStarted = true;
       _bufferingSince = null;
       _stableSince = DateTime.now();
+      final prev = _prevController;
+      _prevController = null;
+      if (prev != null && !identical(prev, controller)) {
+        unawaited(prev.dispose().catchError((_) {}));
+      }
       return true;
     } catch (e) {
       _lastPlayError = e.toString();
-      if (identical(_controller, controller)) _controller = null;
+      controller.removeListener(_onTick);
+      if (identical(_controller, controller)) {
+        // المحاولة فشلت: نرجع للمشغل القديم بدل شاشة سودا.
+        _controller = _prevController;
+        _prevController = null;
+        _controller?.addListener(_onTick);
+      }
       unawaited(controller.dispose().catchError((_) {}));
       return false;
     }
@@ -3810,6 +3844,48 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  /// نزول درجة جودة عند التقطيع المتكرر. بيرجع true لو نزّل فعلًا.
+  /// التقطيع المتكرر غالبًا معناه جودة أعلى من سرعة/ثبات النت أو
+  /// مصدر البث نفسه، فجودة أقل بتثبّت التشغيل بدل إعادة التحميل.
+  bool _dropQuality() {
+    if (_variants.length <= 1 || _loading) return false;
+    final last = _variants.length - 1;
+    final target = _variantIndex < 0
+        ? (_variants.length * 2 ~/ 3).clamp(1, last)
+        : _variantIndex + 1;
+    if (target > last || target == _variantIndex) return false;
+    final picked = _variants[target];
+    _variantIndex = target;
+    _qualityAutoApplied = true;
+    _qualityLabel = picked.label;
+    _stallCount = 0;
+    _stallWindowStart = null;
+    _showToast(
+        'البث بيقطع، نزلنا الجودة لـ ${picked.label} عشان يثبت 📶');
+    final pos = _controller?.value.position;
+    unawaited(_start(picked.url,
+        seekTo: _p.isLive ? null : pos,
+        allowAlternate: false,
+        quiet: true));
+    return true;
+  }
+
+  /// استئناف خفيف من نفس المشغل من غير إعادة تحميل كاملة:
+  /// تشغيل تاني، وللايف قفزة لآخر البث المتاح.
+  void _gentleResume() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    unawaited(() async {
+      try {
+        if (_p.isLive && c.value.duration > const Duration(seconds: 5)) {
+          await c.seekTo(
+              c.value.duration - const Duration(seconds: 2));
+        }
+        await c.play();
+      } catch (_) {}
+    }());
+  }
+
   /// إعادة اتصال تلقائية لما البث يفصل أو يعلّق، بمحاولات متدرجة.
   void _scheduleReconnect() {
     if (!_p.isLive || _userPaused || _reconnecting || _loading) return;
@@ -3844,7 +3920,12 @@ class _PlayerPageState extends State<PlayerPage>
         _reconnecting = false;
         return;
       }
-      _start(_p.url);
+      // تقطيع متكرر وفيه جودة أقل: نعيد الاتصال بيها على طول.
+      if (_stallCount >= 2 && _dropQuality()) {
+        _reconnecting = false;
+        return;
+      }
+      _start(_p.url, quiet: _playingStarted);
     });
   }
 
@@ -3861,22 +3942,72 @@ class _PlayerPageState extends State<PlayerPage>
       _scheduleReconnect();
       return;
     }
-    // ثبات طويل = نصفّر عداد إعادة الاتصال.
+    // ثبات طويل = نصفّر عدادات إعادة الاتصال والتقطيع.
     if (c.value.isPlaying && !c.value.isBuffering) {
+      _stallCounted = false;
+      _gentleTried = false;
       final since = _stableSince;
       if (since != null &&
-          DateTime.now().difference(since).inSeconds >= 30) {
+          DateTime.now().difference(since).inSeconds >= 60) {
         _reconnectRound = 0;
+        _stallCount = 0;
+        _stallWindowStart = null;
+      }
+    }
+    // كشف تجمّد الصورة حتى لو المشغل مش معلن Buffering:
+    // الوقت واقف والمفروض شغال = تعليق.
+    if (_p.isLive && !_userPaused && c.value.isPlaying) {
+      if (c.value.position > _lastPosition) {
+        _lastPosition = c.value.position;
+        _positionFrozenSince = null;
+      } else if (!c.value.isBuffering) {
+        _positionFrozenSince ??= DateTime.now();
+        if (DateTime.now().difference(_positionFrozenSince!).inSeconds >=
+            8) {
+          _positionFrozenSince = null;
+          _bufferingSince ??= DateTime.now()
+              .subtract(Duration(seconds: stallSeconds()));
+        }
       }
     }
     if (_p.isLive &&
         !_userPaused &&
-        c.value.isBuffering &&
-        _bufferingSince != null &&
-        DateTime.now().difference(_bufferingSince!).inSeconds >=
-            stallSeconds()) {
-      _bufferingSince = null;
-      _scheduleReconnect();
+        (c.value.isBuffering || _bufferingSince != null) &&
+        _bufferingSince != null) {
+      final bufferingFor =
+          DateTime.now().difference(_bufferingSince!).inSeconds;
+      // نعدّ كل تعليق واضح مرة واحدة في نافذة ٣ دقايق.
+      if (bufferingFor >= 4 && !_stallCounted) {
+        _stallCounted = true;
+        final now = DateTime.now();
+        if (_stallWindowStart == null ||
+            now.difference(_stallWindowStart!).inMinutes >= 3) {
+          _stallWindowStart = now;
+          _stallCount = 0;
+        }
+        _stallCount++;
+        // تقطيع متكرر: نزول جودة فورًا بدل انتظار إعادة تحميل كاملة.
+        if (_stallCount >= 2 && _dropQuality()) {
+          _bufferingSince = null;
+          return;
+        }
+      }
+      if (bufferingFor >= stallSeconds()) {
+        if (!_gentleTried) {
+          // توقف قصير/متوسط: استئناف خفيف من نفس النقطة الأول،
+          // ونديله مهلة تانية قبل أي إعادة اتصال كاملة.
+          _gentleTried = true;
+          _bufferingSince = DateTime.now();
+          _gentleResume();
+          if (mounted) setState(() {});
+          return;
+        }
+        _bufferingSince = null;
+        _scheduleReconnect();
+        return;
+      }
+      // إعادة رسم عشان رسالة التحميل تظهر بعد ثواني مش فورًا.
+      if (mounted && bufferingFor >= 3) setState(() {});
     }
   }
 
@@ -3911,6 +4042,19 @@ class _PlayerPageState extends State<PlayerPage>
     _resumed = false;
     _reconnectRound = 0;
     _reconnecting = false;
+    _variantIndex = -1;
+    _stallCount = 0;
+    _stallWindowStart = null;
+    _stallCounted = false;
+    _gentleTried = false;
+    _quietStart = false;
+    _lastPosition = Duration.zero;
+    _positionFrozenSince = null;
+    final prevFrame = _prevController;
+    _prevController = null;
+    if (prevFrame != null) {
+      unawaited(prevFrame.dispose().catchError((_) {}));
+    }
     _showControls = true;
     _showToast('${_index + 1} • ${_p.name} 📺');
     _start(_p.url);
@@ -4061,7 +4205,7 @@ class _PlayerPageState extends State<PlayerPage>
       }
     }
     if (_p.isLive) {
-      return 'البث ما اشتغلش دلوقتي بعد كذا محاولة، وجربنا أخف جودة متاحة لو البث فيه مستويات. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني أو انقل لقناة تانية.';
+      return 'البث ما اشتغلش دلوقتي بعد كذا محاولة، وجربنا أخف جودة متاحة لو البث فيه مستويات. التقطيع المتكرر غالبًا سببه سرعة/ثبات النت أو مصدر البث نفسه، خصوصًا لو الجودة عالية. جرّب جودة أقل من زرار الجودة أو شبكة أثبت، واتأكد إن اشتراكك لسه ساري، وبعدين حاول تاني أو انقل لقناة تانية.';
     }
     return 'الملف ما اشتغلش دلوقتي. ممكن الصيغة مش مدعومة على الجهاز أو الرابط واقف. حاول تاني أو جرّب صيغة تانية.';
   }
@@ -4102,7 +4246,8 @@ class _PlayerPageState extends State<PlayerPage>
     final buffering = c.value.isInitialized && c.value.isBuffering;
     if (buffering && _bufferingSince == null) {
       _bufferingSince = DateTime.now();
-    } else if (!buffering) {
+      _stableSince = null;
+    } else if (!buffering && _positionFrozenSince == null) {
       _bufferingSince = null;
       if (c.value.isPlaying) _stableSince ??= DateTime.now();
     }
@@ -4233,12 +4378,17 @@ class _PlayerPageState extends State<PlayerPage>
     final pos = _controller?.value.position;
     _qualityAutoApplied = true;
     if (picked == 'auto') {
+      _variantIndex = -1;
       setState(() => _qualityLabel = 'تلقائي (أعلى جودة)');
-      await _start(_p.url, seekTo: _p.isLive ? null : pos, manual: true);
+      await _start(_p.url,
+          seekTo: _p.isLive ? null : pos, manual: true, quiet: true);
     } else if (picked is HlsVariant) {
+      _variantIndex = _variants.indexOf(picked);
       setState(() => _qualityLabel = picked.label);
       await _start(picked.url,
-          seekTo: _p.isLive ? null : pos, allowAlternate: false);
+          seekTo: _p.isLive ? null : pos,
+          allowAlternate: false,
+          quiet: true);
     }
   }
 
@@ -4313,6 +4463,7 @@ class _PlayerPageState extends State<PlayerPage>
     final c = _controller;
     c?.removeListener(_onTick);
     c?.dispose();
+    _prevController?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -4320,7 +4471,13 @@ class _PlayerPageState extends State<PlayerPage>
 
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
+    final active = _controller;
+    // أثناء إعادة الاتصال/نزول الجودة نعرض آخر صورة من المشغل القديم
+    // لحد ما الجديد يجهز، بدل شاشة سودا وتحميل من الصفر.
+    final controller =
+        (active != null && active.value.isInitialized)
+            ? active
+            : (_prevController ?? active);
     final ready = controller != null && controller.value.isInitialized;
     final duration = ready ? controller.value.duration : Duration.zero;
     final position = ready ? controller.value.position : Duration.zero;
@@ -4471,7 +4628,14 @@ class _PlayerPageState extends State<PlayerPage>
               child: _LogoWatermark(
                   size: compactControls ? 44 : 58, opacity: 0.38),
               ),
-            if ((_loading || _buffering) && _error == null)
+            if (((_loading && !_quietStart) ||
+                    (_buffering &&
+                        _bufferingSince != null &&
+                        DateTime.now()
+                                .difference(_bufferingSince!)
+                                .inSeconds >=
+                            3)) &&
+                _error == null)
               Center(
                 child: Container(
                   padding:
@@ -4486,9 +4650,14 @@ class _PlayerPageState extends State<PlayerPage>
                       const CircularProgressIndicator(
                           color: Color(0xFF22C55E)),
                       const SizedBox(height: 12),
-                      Text(_reconnecting
-                          ? 'بيعيد الاتصال… 📡'
-                          : 'بيحمّل القناة… 📺'),
+                      Text(
+                        _reconnecting
+                            ? 'بيعيد الاتصال… 📡'
+                            : (_playingStarted
+                                ? 'البث بيقطع… غالبًا النت أو مصدر القناة مش ثابت، بنظبطه 📶'
+                                : 'بيحمّل القناة… 📺'),
+                        textAlign: TextAlign.center,
+                      ),
                     ],
                   ),
                 ),
