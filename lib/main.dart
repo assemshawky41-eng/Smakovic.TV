@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.4.2+13';
+const String kAppVersion = '1.5.0+14';
 
 /// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
 /// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
@@ -51,6 +51,10 @@ class AppSettings {
   double fontScale = 1.0;
   int gridDelta = 0; // -1 كروت أكبر، 0 عادي، 1 كروت أصغر
   bool rtl = true;
+  String themeName = 'midnight'; // midnight|emerald|royal|sunset|mono
+  bool tvMode = false;
+  bool resumeLastChannel = false;
+  bool fastZap = true;
 
   Future<void> load() async {
     try {
@@ -70,6 +74,10 @@ class AppSettings {
       fontScale = (prefs.getDouble('set_font_scale') ?? 1.0).clamp(0.85, 1.3);
       gridDelta = (prefs.getInt('set_grid_delta') ?? 0).clamp(-1, 1);
       rtl = prefs.getBool('set_rtl') ?? true;
+      themeName = prefs.getString('set_theme') ?? 'midnight';
+      tvMode = prefs.getBool('set_tv_mode') ?? false;
+      resumeLastChannel = prefs.getBool('set_resume_last') ?? false;
+      fastZap = prefs.getBool('set_fast_zap') ?? true;
     } catch (_) {}
   }
 
@@ -89,6 +97,10 @@ class AppSettings {
       await prefs.setDouble('set_font_scale', fontScale);
       await prefs.setInt('set_grid_delta', gridDelta);
       await prefs.setBool('set_rtl', rtl);
+      await prefs.setString('set_theme', themeName);
+      await prefs.setBool('set_tv_mode', tvMode);
+      await prefs.setBool('set_resume_last', resumeLastChannel);
+      await prefs.setBool('set_fast_zap', fastZap);
     } catch (_) {}
   }
 
@@ -105,6 +117,10 @@ class AppSettings {
     fontScale = 1.0;
     gridDelta = 0;
     rtl = true;
+    themeName = 'midnight';
+    tvMode = false;
+    resumeLastChannel = false;
+    fastZap = true;
     await save();
   }
 }
@@ -192,6 +208,9 @@ class _WatermarkBackground extends StatelessWidget {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // كاش صور محدود: لوجوهات وبوسترات صغيرة تتكرر من غير ما تاكل الذاكرة.
+  PaintingBinding.instance.imageCache.maximumSize = 320;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
   await AppSettings.instance.load();
   // ويندوز: video_player الرسمي مالوش تنفيذ ويندوز، فبنفعّل محرك fvp
   // (FFmpeg) على ويندوز بس عشان HLS/TS/MKV يشتغلوا. أندرويد يفضل
@@ -1230,37 +1249,57 @@ const List<Channel> kEmbeddedChannels = [
   Channel('الرسالة', kCatReligion, '11296 أفقي H'),
 ];
 
+/// ثيمات ألوان يختارها صاحب البرنامج من الإعدادات.
+ThemeData _appTheme(String name, bool tvMode) {
+  final (bg, primary, secondary, surface) = switch (name) {
+    'emerald' => (const Color(0xFF04150E), const Color(0xFF10B981),
+        const Color(0xFFF59E0B), const Color(0xFF0C2B1E)),
+    'royal' => (const Color(0xFF12082B), const Color(0xFF8B5CF6),
+        const Color(0xFF38BDF8), const Color(0xFF241447)),
+    'sunset' => (const Color(0xFF1D0B12), const Color(0xFFF97316),
+        const Color(0xFFEC4899), const Color(0xFF33151F)),
+    'mono' => (const Color(0xFF0A0A0A), const Color(0xFFE5E7EB),
+        const Color(0xFF9CA3AF), const Color(0xFF1F1F1F)),
+    _ => (const Color(0xFF0B1220), const Color(0xFF22C55E),
+        const Color(0xFFF59E0B), const Color(0xFF16213A)),
+  };
+  return ThemeData.dark(useMaterial3: true).copyWith(
+    scaffoldBackgroundColor: bg,
+    colorScheme: ColorScheme.dark(
+        primary: primary, secondary: secondary, surface: surface),
+    // وضع التلفزيون: تركيز الريموت باين بوضوح حوالين العنصر المختار.
+    focusColor: primary.withValues(alpha: tvMode ? 0.45 : 0.12),
+    highlightColor: primary.withValues(alpha: tvMode ? 0.35 : 0.12),
+  );
+}
+
 class SmakovicTvApp extends StatelessWidget {
   const SmakovicTvApp({super.key});
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Smakovic TV',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true).copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0B1220),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF22C55E),
-          secondary: Color(0xFFF59E0B),
-          surface: Color(0xFF16213A),
-        ),
-      ),
-      builder: (context, child) => ValueListenableBuilder<int>(
-        valueListenable: AppSettings.revision,
-        builder: (context, _, __) {
-          final set = AppSettings.instance;
-          final mq = MediaQuery.of(context);
-          return Directionality(
-            textDirection: set.rtl ? TextDirection.rtl : TextDirection.ltr,
-            child: MediaQuery(
-              data: mq.copyWith(
-                  textScaler: TextScaler.linear(set.fontScale)),
-              child: child ?? const SizedBox.shrink(),
-            ),
-          );
-        },
-      ),
-      home: const HomePage(),
+    return ValueListenableBuilder<int>(
+      valueListenable: AppSettings.revision,
+      builder: (context, _, __) {
+        final set = AppSettings.instance;
+        return MaterialApp(
+          title: 'Smakovic TV',
+          debugShowCheckedModeBanner: false,
+          theme: _appTheme(set.themeName, set.tvMode),
+          builder: (context, child) {
+            final mq = MediaQuery.of(context);
+            return Directionality(
+              textDirection: set.rtl ? TextDirection.rtl : TextDirection.ltr,
+              child: MediaQuery(
+                data: mq.copyWith(
+                    textScaler: TextScaler.linear(
+                        set.fontScale * (set.tvMode ? 1.15 : 1.0))),
+                child: child ?? const SizedBox.shrink(),
+              ),
+            );
+          },
+          home: const HomePage(),
+        );
+      },
     );
   }
 }
@@ -1303,6 +1342,7 @@ class _HomePageState extends State<HomePage> {
       if (mounted && AppSettings.instance.autoUpdateChannels) {
         _refreshChannels(manual: false);
       }
+      _maybeResumeLastChannel();
     });
     _autoRefreshTimer = Timer.periodic(
       _kAutoRefreshEvery,
@@ -1312,6 +1352,43 @@ class _HomePageState extends State<HomePage> {
         }
       },
     );
+  }
+
+  bool _resumedLast = false;
+
+  /// آخر قناة ترجع لوحدها عند الفتح لو صاحب البرنامج فعّلها.
+  Future<void> _maybeResumeLastChannel() async {
+    if (_resumedLast || !AppSettings.instance.resumeLastChannel) return;
+    _resumedLast = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('last_channel');
+      if (raw == null || raw.isEmpty || !mounted) return;
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      final url = (m['url'] ?? '').toString();
+      if (url.isEmpty || url.startsWith('/') || url.startsWith('file://')) {
+        return;
+      }
+      final headers = <String, String>{};
+      final h = m['headers'];
+      if (h is Map) {
+        h.forEach((k, v) => headers[k.toString()] = v.toString());
+      }
+      if (!mounted) return;
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          playable: Playable(
+            name: (m['name'] ?? 'آخر قناة').toString(),
+            url: url,
+            subtitle: (m['subtitle'] ?? '').toString(),
+            isLive: true,
+            poster: m['poster']?.toString(),
+            headers: headers,
+            group: (m['group'] ?? '').toString(),
+          ),
+        ),
+      ));
+    } catch (_) {}
   }
 
   @override
@@ -1862,6 +1939,8 @@ class _HomePageState extends State<HomePage> {
                                           width: 38,
                                           height: 38,
                                           fit: BoxFit.contain,
+                                          cacheWidth: 96,
+                                          filterQuality: FilterQuality.low,
                                           errorBuilder: (_, __, ___) => Icon(
                                             ch.playable
                                                 ? Icons.play_circle_fill
@@ -2154,7 +2233,7 @@ class _PlayerPageState extends State<PlayerPage>
       if (i > 0) {
         // وقفة متدرجة بين المحاولات من غير ما نزعج المستخدم.
         await Future<void>.delayed(
-            Duration(milliseconds: i == 1 ? 400 : 1500));
+            Duration(milliseconds: i == 1 ? 250 : 1200));
         if (!mounted || session != _session) return;
       }
       final ok = await _tryPlay(attempts[i], session, seekTo: seekTo);
@@ -2165,6 +2244,8 @@ class _PlayerPageState extends State<PlayerPage>
           _reconnecting = false;
         });
         _armHide();
+        _saveLastChannel();
+        _prefetchNeighbors(session);
         return;
       }
     }
@@ -2209,7 +2290,7 @@ class _PlayerPageState extends State<PlayerPage>
     try {
       await controller
           .initialize()
-          .timeout(Duration(seconds: _p.isLive ? 14 : 30));
+          .timeout(Duration(seconds: _p.isLive ? 10 : 30));
       if (!mounted || session != _session) {
         unawaited(controller.dispose().catchError((_) {}));
         return false;
@@ -2241,6 +2322,61 @@ class _PlayerPageState extends State<PlayerPage>
       if (identical(_controller, controller)) _controller = null;
       unawaited(controller.dispose().catchError((_) {}));
       return false;
+    }
+  }
+
+  void _saveLastChannel() {
+    if (!_p.isLive || _p.isFile || _p.url.isEmpty) return;
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+            'last_channel',
+            jsonEncode(<String, dynamic>{
+              'name': _p.name,
+              'url': _p.url,
+              'subtitle': _p.subtitle,
+              'poster': _p.poster,
+              'group': _p.group,
+              'headers': _p.headers,
+            }));
+      } catch (_) {}
+    }());
+  }
+
+  /// تجهيز القناة اللي بعدها/قبلها: تسخين DNS/TLS بجلب أول البث
+  /// وقفله فورًا، فالتبديل يبدأ أسرع من غير ما ناخد خط بث تاني.
+  void _prefetchNeighbors(int session) {
+    if (!AppSettings.instance.fastZap || !_hasQueue || !_p.isLive) return;
+    final targets = <Playable>{
+      _queue[(_index + 1) % _queue.length],
+      _queue[(_index - 1 + _queue.length) % _queue.length],
+    };
+    for (final t in targets) {
+      if (t.url.isEmpty || t.isFile) continue;
+      unawaited(() async {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 5);
+        try {
+          final uri = Uri.tryParse(t.url);
+          if (uri == null || !uri.hasScheme) return;
+          // HEAD بس: تسخين من غير حجز خط بث عند مقدم الاشتراك.
+          final req = await client.headUrl(uri);
+          req.followRedirects = true;
+          req.headers.set(HttpHeaders.userAgentHeader,
+              _kStreamHeaders['User-Agent']!);
+          t.headers.forEach((k, v) {
+            try { req.headers.set(k, v); } catch (_) {}
+          });
+          final resp =
+              await req.close().timeout(const Duration(seconds: 6));
+          await resp.drain<void>().timeout(const Duration(seconds: 4),
+              onTimeout: () {});
+        } catch (_) {
+        } finally {
+          client.close(force: true);
+        }
+      }());
     }
   }
 
@@ -5916,7 +6052,8 @@ Widget _posterImage(String url, IconData fallback) {
   return Image.network(
     url,
     fit: BoxFit.cover,
-    cacheWidth: 300,
+    cacheWidth: 240,
+    filterQuality: FilterQuality.low,
     errorBuilder: (_, __, ___) => Container(
       color: const Color(0xFF1E293B),
       child: Icon(fallback, size: 44, color: Colors.white38),
@@ -6185,6 +6322,10 @@ class _CatalogSectionState extends State<_CatalogSection> {
   Set<String> _favKeys = <String>{};
   final TextEditingController _search = TextEditingController();
   Timer? _debounce;
+  // فهرس بحث جاهز + نتيجة محفوظة: البحث على قوائم ضخمة من غير تجميد.
+  List<String> _searchIndex = <String>[];
+  List<XtreamItem>? _visibleCache;
+  String _visibleKey = '';
 
   @override
   void initState() {
@@ -6244,6 +6385,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
                 kidCatIds.contains(e.categoryId) || _isKidsText(e.name))
             .toList();
       }
+      _searchIndex = items.map((e) => e.name.toLowerCase()).toList();
+      _visibleCache = null;
       setState(() {
         _cats = cats;
         _items = items;
@@ -6264,15 +6407,25 @@ class _CatalogSectionState extends State<_CatalogSection> {
   }
 
   List<XtreamItem> get _visible {
-    Iterable<XtreamItem> list = _items;
-    if (_catId.isNotEmpty) {
-      list = list.where((e) => e.categoryId == _catId);
-    }
     final q = _query.trim().toLowerCase();
-    if (q.isNotEmpty) {
-      list = list.where((e) => e.name.toLowerCase().contains(q));
+    final key = '$_catId|$q|${_items.length}';
+    final cached = _visibleCache;
+    if (cached != null && _visibleKey == key) return cached;
+    final out = <XtreamItem>[];
+    for (var i = 0; i < _items.length; i++) {
+      final e = _items[i];
+      if (_catId.isNotEmpty && e.categoryId != _catId) continue;
+      if (q.isNotEmpty &&
+          !(i < _searchIndex.length
+              ? _searchIndex[i].contains(q)
+              : e.name.toLowerCase().contains(q))) {
+        continue;
+      }
+      out.add(e);
     }
-    return list.toList();
+    _visibleKey = key;
+    _visibleCache = out;
+    return out;
   }
 
   void _openItem(XtreamItem item) {
@@ -6407,7 +6560,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
                   controller: _search,
                   onChanged: (v) {
                     _debounce?.cancel();
-                    _debounce = Timer(const Duration(milliseconds: 250),
+                    _debounce = Timer(const Duration(milliseconds: 180),
                         () {
                       if (mounted) setState(() => _query = v);
                     });
@@ -8221,6 +8374,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     _switchRow('الشاشة تفضل منورة',
                         'ما تطفيش طول ما القناة أو الفيلم شغال',
                         _set.keepScreenOn, (v) => _set.keepScreenOn = v),
+                    _switchRow('تبديل قنوات سريع ⚡',
+                        'يجهّز القناة اللي بعدها وقبلها في الخلفية',
+                        _set.fastZap, (v) => _set.fastZap = v),
+                    _switchRow('آخر قناة ترجع عند الفتح',
+                        'يفتح آخر قناة كنت عليها لوحده أول ما البرنامج يفتح',
+                        _set.resumeLastChannel,
+                        (v) => _set.resumeLastChannel = v),
                     _switchRow('إعادة اتصال تلقائية',
                         'لو البث فصل أو علّق يرجع لوحده',
                         _set.autoReconnect, (v) => _set.autoReconnect = v),
@@ -8271,6 +8431,20 @@ class _SettingsPageState extends State<SettingsPage> {
                   ]),
                   // ----- الشكل -----
                   _section('الشكل واللغة 🎨', [
+                    _choiceRow(
+                        'ثيم الألوان',
+                        const [
+                          ('midnight', 'ليلي 🌙'),
+                          ('emerald', 'زمردي 💚'),
+                          ('royal', 'ملكي 💜'),
+                          ('sunset', 'غروب 🧡'),
+                          ('mono', 'أبيض وأسود 🖤'),
+                        ],
+                        _set.themeName,
+                        (v) => _set.themeName = v),
+                    _switchRow('وضع التلفزيون والريموت 📺',
+                        'خط أكبر وتركيز ريموت واضح للشاشات الكبيرة',
+                        _set.tvMode, (v) => _set.tvMode = v),
                     _sliderRow('حجم الخط', _set.fontScale, 0.85, 1.3,
                         '${(_set.fontScale * 100).round()}%',
                         (v) => _set.fontScale = v),
