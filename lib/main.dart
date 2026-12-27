@@ -8465,6 +8465,9 @@ class _CatalogSectionState extends State<_CatalogSection> {
   final Set<String> _openFolders = <String>{};
   bool _foldersTouched = false;
   Timer? _signalRefresh;
+  // كاش تجميع الفولدرات: التجميع بيتحسب مرة واحدة لنفس القائمة.
+  Map<String, List<XtreamItem>>? _folderGroupsCache;
+  List<XtreamItem>? _folderGroupsFor;
 
   @override
   void initState() {
