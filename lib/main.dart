@@ -30,13 +30,18 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.6.1+18';
+const String kAppVersion = '1.6.3+20';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
 /// سواء عند أول فتح (cold) أو وهو شغال (warm).
 const MethodChannel _kOpenFileChannel =
     MethodChannel('smakovic_tv/open_file');
+
+/// قناة صورة داخل صورة (PiP) على أندرويد 8+، من غير مكتبات:
+/// MainActivity بيدخل PiP وبيبلغنا لما الشباك يفتح/يقفل،
+/// والتشغيل بيكمل في نفس المشغل من غير إعادة تحميل.
+const MethodChannel _kPipChannel = MethodChannel('smakovic_tv/pip');
 
 /// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
 /// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
@@ -54,6 +59,7 @@ class AppSettings {
   String streamFormat = 'auto'; // auto | mp4 | m3u8 | ts
   String bufferMode = 'auto'; // small | auto | large (مهلة البدء والبفر)
   bool autoFullscreen = false;
+  bool pipAuto = true; // صورة داخل صورة تلقائيًا عند الخروج
   String defaultQuality = 'auto'; // auto | highest | lowest
   bool autoUpdateChannels = true;
   double fontScale = 1.0;
@@ -81,6 +87,7 @@ class AppSettings {
       streamFormat = prefs.getString('set_stream_format') ?? 'auto';
       bufferMode = prefs.getString('set_buffer_mode') ?? 'auto';
       autoFullscreen = prefs.getBool('set_auto_fullscreen') ?? false;
+      pipAuto = prefs.getBool('set_pip_auto') ?? true;
       defaultQuality = prefs.getString('set_default_quality') ?? 'auto';
       autoUpdateChannels = prefs.getBool('set_auto_update') ?? true;
       fontScale = (prefs.getDouble('set_font_scale') ?? 1.0).clamp(0.85, 1.3);
@@ -121,6 +128,7 @@ class AppSettings {
       await prefs.setString('set_stream_format', streamFormat);
       await prefs.setString('set_buffer_mode', bufferMode);
       await prefs.setBool('set_auto_fullscreen', autoFullscreen);
+      await prefs.setBool('set_pip_auto', pipAuto);
       await prefs.setString('set_default_quality', defaultQuality);
       await prefs.setBool('set_auto_update', autoUpdateChannels);
       await prefs.setDouble('set_font_scale', fontScale);
@@ -145,6 +153,7 @@ class AppSettings {
     streamFormat = 'auto';
     bufferMode = 'auto';
     autoFullscreen = false;
+    pipAuto = true;
     defaultQuality = 'auto';
     autoUpdateChannels = true;
     fontScale = 1.0;
@@ -3094,6 +3103,10 @@ class _PlayerPageState extends State<PlayerPage>
   bool _reconnecting = false;
   bool _userPaused = false;
   bool _fullscreen = false;
+  bool _inPip = false;
+  bool? _lastPipPlaying;
+  int _lastPipAspectW = 0;
+  int _lastPipAspectH = 0;
   int _reconnectRound = 0;
   DateTime? _bufferingSince;
   DateTime? _stableSince;
@@ -3136,6 +3149,7 @@ class _PlayerPageState extends State<PlayerPage>
       _current = _queue[_index];
     }
     WidgetsBinding.instance.addObserver(this);
+    _initPip();
     // الشاشة تفضل شغالة طول ما المشغل مفتوح (قناة/فيلم/مسلسل/ميديا)،
     // وبتتفك في dispose لما يخرج من المشغل.
     _keepScreenOn();
@@ -3178,9 +3192,126 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+
+  // ----- صورة داخل صورة (PiP) -----
+  void _initPip() {
+    if (kIsWeb || !Platform.isAndroid) return;
+    _kPipChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onPipModeChanged') {
+        final inPip = call.arguments == true;
+        if (mounted) {
+          setState(() {
+            _inPip = inPip;
+            if (inPip) {
+              // شباك صغير: فيديو بس، من غير أزرار ولا لوحة.
+              _showControls = false;
+              _panelOpen = false;
+            } else {
+              // رجعنا للبرنامج: الشاشة تكبر والتشغيل يكمل
+              // من نفس المشغل، من غير أي إعادة تحميل.
+              _showControls = true;
+              _armHide();
+              _keepScreenOn();
+              final c = _controller;
+              if (!_userPaused &&
+                  c != null &&
+                  c.value.isInitialized &&
+                  !c.value.isPlaying &&
+                  _error == null &&
+                  !_loading) {
+                c.play().catchError((_) {});
+              }
+            }
+          });
+        }
+      } else if (call.method == 'onPipAction' &&
+          call.arguments == 'togglePlayPause') {
+        await _togglePlayPause();
+      }
+      return null;
+    });
+    _syncPipParams(force: true);
+  }
+
+  /// يبعت لMainActivity حالة التشغيل وأبعاد الفيديو وإعداد الدخول
+  /// التلقائي، عشان الخروج من البرنامج يدخل PiP لوحده لو مفعّل.
+  void _syncPipParams({bool force = false}) {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final c = _controller;
+    final playing = c != null &&
+        c.value.isInitialized &&
+        c.value.isPlaying &&
+        !_userPaused;
+    var w = 16;
+    var h = 9;
+    if (c != null && c.value.isInitialized && c.value.size.width > 0) {
+      w = c.value.size.width.round();
+      h = c.value.size.height.round();
+      if (h <= 0) h = 9;
+    }
+    if (!force &&
+        playing == _lastPipPlaying &&
+        w == _lastPipAspectW &&
+        h == _lastPipAspectH) {
+      return;
+    }
+    _lastPipPlaying = playing;
+    _lastPipAspectW = w;
+    _lastPipAspectH = h;
+    _kPipChannel.invokeMethod<void>('setPipParams', <String, dynamic>{
+      'autoEnter': AppSettings.instance.pipAuto,
+      'playing': playing,
+      'aspectWidth': w,
+      'aspectHeight': h,
+    }).catchError((_) {});
+  }
+
+  Future<void> _enterPip() async {
+    void tell(String msg) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(msg)));
+      }
+    }
+
+    if (kIsWeb || !Platform.isAndroid) {
+      tell('صورة داخل صورة متاحة على أندرويد 8 أو أحدث بس');
+      return;
+    }
+    final c = _controller;
+    if (c == null || !c.value.isInitialized || _error != null) {
+      tell('استنى القناة تشتغل الأول وبعدين دوس صورة داخل صورة');
+      return;
+    }
+    if (_userPaused || !c.value.isPlaying) {
+      _userPaused = false;
+      await c.play().catchError((_) {});
+    }
+    _syncPipParams(force: true);
+    String? result;
+    try {
+      result = await _kPipChannel
+          .invokeMethod<String>('enterPip')
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      result = 'error';
+    }
+    if (result == 'ok') return;
+    if (result == 'unsupported') {
+      tell('جهازك مش بيدعم صورة داخل صورة: دي محتاجة أندرويد 8 '
+          'أو أحدث وجهاز بيدعمها');
+    } else if (result == 'disabled') {
+      tell('صورة داخل صورة مقفولة للبرنامج من إعدادات الجهاز: '
+          'افتح إعدادات التطبيقات ← Smakovic TV وفعّلها');
+    } else {
+      tell('ما عرفناش ندخل صورة داخل صورة دلوقتي، جرّب تاني');
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // ما نوقفش البث لما البرنامج يتصغر مؤقتًا؛ ولما نرجع نكمل لو كان شغال.
+    // ما نوقفش البث لما البرنامج يتصغر أو يدخل صورة داخل صورة؛
+    // ولما نرجع نكمل من نفس المشغل من غير إعادة تحميل.
     if (state == AppLifecycleState.resumed) {
       _keepScreenOn();
     }
@@ -3937,6 +4068,7 @@ class _PlayerPageState extends State<PlayerPage>
   void _onTick() {
     final c = _controller;
     if (c == null) return;
+    _syncPipParams();
     // حالة الـBuffering والخطأ بتتحدث فورًا عشان الشاشة ما تبقاش سودا.
     final buffering = c.value.isInitialized && c.value.isBuffering;
     if (buffering && _bufferingSince == null) {
@@ -3995,6 +4127,7 @@ class _PlayerPageState extends State<PlayerPage>
       await c.play();
     }
     if (mounted) setState(() {});
+    _syncPipParams(force: true);
     _armHide();
   }
 
@@ -4137,6 +4270,15 @@ class _PlayerPageState extends State<PlayerPage>
     _panelScroll.dispose();
     _toastTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    if (!kIsWeb && Platform.isAndroid) {
+      _kPipChannel.setMethodCallHandler(null);
+      _kPipChannel.invokeMethod<void>('setPipParams', <String, dynamic>{
+        'autoEnter': false,
+        'playing': false,
+        'aspectWidth': 16,
+        'aspectHeight': 9,
+      }).catchError((_) {});
+    }
     WakelockPlus.disable().catchError((_) {});
     _saveResume();
     final c = _controller;
@@ -4243,6 +4385,10 @@ class _PlayerPageState extends State<PlayerPage>
             }
             return KeyEventResult.handled;
           }
+          if (key == LogicalKeyboardKey.keyP) {
+            _enterPip();
+            return KeyEventResult.handled;
+          }
           if (key == LogicalKeyboardKey.keyM) {
             final c = _controller;
             if (c != null && c.value.isInitialized) {
@@ -4289,12 +4435,13 @@ class _PlayerPageState extends State<PlayerPage>
                   child: VideoPlayer(controller),
                 ),
               ),
-            Positioned(
+            if (!_inPip)
+              Positioned(
               top: mq.viewPadding.top + 86,
               right: 14,
               child: _LogoWatermark(
                   size: compactControls ? 44 : 58, opacity: 0.38),
-            ),
+              ),
             if ((_loading || _buffering) && _error == null)
               Center(
                 child: Container(
@@ -4317,7 +4464,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
-            if (_toast != null)
+            if (_toast != null && !_inPip)
               Positioned(
                 top: mq.viewPadding.top + 72,
                 left: 0,
@@ -4379,7 +4526,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
-            if (_showControls)
+            if (_showControls && !_inPip)
               Positioned(
                 top: 0,
                 left: 0,
@@ -4439,7 +4586,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
-            if (_showControls && (ready || _hasQueue))
+            if (_showControls && !_inPip && (ready || _hasQueue))
               Positioned(
                 bottom: 0,
                 left: 0,
@@ -4598,6 +4745,16 @@ class _PlayerPageState extends State<PlayerPage>
                             onPressed: _tracksInfo,
                           ),
                           SizedBox(width: controlGap),
+                          if (!kIsWeb && Platform.isAndroid) ...[
+                            IconButton.filledTonal(
+                              iconSize: compactControls ? 20 : 24,
+                              tooltip: 'صورة داخل صورة (P)',
+                              icon: const Icon(
+                                  Icons.picture_in_picture_alt),
+                              onPressed: _enterPip,
+                            ),
+                            SizedBox(width: controlGap),
+                          ],
                           IconButton.filledTonal(
                             iconSize: compactControls ? 20 : 24,
                             tooltip: 'ملء الشاشة (F)',
@@ -4614,7 +4771,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
-            _buildPanel(context),
+            if (!_inPip) _buildPanel(context),
           ],
         ),
         ),
@@ -10107,6 +10264,19 @@ class _SettingsPageState extends State<SettingsPage> {
                         'المشغل يفتح ملء الشاشة وعرضي على طول',
                         _set.autoFullscreen,
                         (v) => _set.autoFullscreen = v),
+                    _switchRow('صورة داخل صورة تلقائيًا 🖼️',
+                        'لما تطلع من البرنامج والقناة شغالة تفضل في شباك صغير فوق الشاشة، ودوس عليها ترجع كبيرة وتكمل من غير تحميل. أندرويد 8 أو أحدث.',
+                        _set.pipAuto, (v) => _set.pipAuto = v),
+                    if (DeviceProfile.current.sdkInt > 0 &&
+                        DeviceProfile.current.sdkInt < 26)
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 6),
+                        child: Text(
+                          'جهازك أندرويد أقل من 8، فصورة داخل صورة مش متاحة عليه. البرنامج نفسه بيشتغل عادي من أندرويد 5.',
+                          style: TextStyle(
+                              color: Colors.white54, height: 1.5),
+                        ),
+                      ),
                     _choiceRow(
                         'الجودة الافتراضية',
                         const [
