@@ -64,6 +64,266 @@ jobs:
               if 'usesCleartextTraffic' not in s:
                   s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
               m.write_text(s)
+          # فتح ملفات M3U/M3U8 من مدير الملفات: intent filters
+          # للامتدادات وأنواع mime بتاعتها، من file/content/http/https.
+          if m.exists():
+              s = m.read_text()
+              if 'smakovic_tv/open_file' not in s and 'audio/x-mpegurl' not in s:
+                  # singleTop عشان الملف الجديد يوصل onNewIntent
+                  # والبرنامج شغال بدل نسخة تانية منه.
+                  def _launch(mo):
+                      tag = mo.group(1)
+                      if 'android:launchMode' in tag:
+                          tag = re.sub(r'android:launchMode="[^"]*"',
+                                       'android:launchMode="singleTop"', tag)
+                      else:
+                          tag = tag + ' android:launchMode="singleTop"'
+                      return tag + mo.group(2)
+                  s, n = re.subn(
+                      r'(<activity[^>]*android:name="(?:\.MainActivity|[^"]*MainActivity)"[^>]*)(>)',
+                      _launch, s, count=1, flags=re.S)
+                  assert n == 1, "MainActivity not found in manifest"
+                  mimes = "\n".join(
+                      '                <data android:mimeType="%s"/>' % t
+                      for t in ("audio/x-mpegurl",
+                                "application/x-mpegurl",
+                                "application/vnd.apple.mpegurl",
+                                "audio/mpegurl"))
+                  patterns = "\n".join(
+                      '                <data android:pathPattern="%s"/>' % pat
+                      for pat in (r".*\\.m3u", r".*\\.m3u8",
+                                  r".*\\..*\\.m3u", r".*\\..*\\.m3u8",
+                                  r".*\\.M3U", r".*\\.M3U8",
+                                  r".*\\..*\\.M3U", r".*\\..*\\.M3U8"))
+                  def _filter(schemes, body, action="android.intent.action.VIEW",
+                              browsable=True):
+                      cats = ('                <category android:name="android.intent.category.DEFAULT"/>\n'
+                              + ('                <category android:name="android.intent.category.BROWSABLE"/>\n'
+                                 if browsable else ''))
+                      scheme_tags = "\n".join(
+                          '                <data android:scheme="%s"/>' % sc
+                          for sc in schemes)
+                      return ('            <intent-filter android:label="Smakovic TV">\n'
+                              '                <action android:name="%s"/>\n'
+                              '%s%s\n%s\n'
+                              '            </intent-filter>\n'
+                              % (action, cats, scheme_tags, body))
+                  ext_body = ('                <data android:host="*"/>\n'
+                              '                <data android:mimeType="*/*"/>\n'
+                              + patterns)
+                  filters = (
+                      _filter(("content", "file"), mimes)
+                      + _filter(("content", "file"), ext_body)
+                      + _filter(("http", "https"), mimes)
+                      + _filter(("http", "https"), ext_body)
+                      + _filter((), mimes,
+                                action="android.intent.action.SEND",
+                                browsable=False))
+                  start = s.find("MainActivity")
+                  end = s.find("</activity>", start)
+                  assert start >= 0 and end > start, "activity end not found"
+                  s = s[:end] + filters + "        " + s[end:]
+                  m.write_text(s)
+              assert 'audio/x-mpegurl' in m.read_text(), "M3U intent filter missing"
+          # MainActivity: platform channel بسيط بيستقبل الملف/الرابط
+          # اللي اتفتح بيه البرنامج (cold + warm) وينسخ ملفات
+          # content/file لمكان يقدر Dart يقراه، من غير مكتبات جديدة.
+          import glob
+          mains = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt",
+                            recursive=True)
+          assert mains, "MainActivity.kt not generated"
+          main_path = pathlib.Path(mains[0])
+          pkg = "com.smakovic.smakovic_tv"
+          for line in main_path.read_text().splitlines():
+              if line.strip().startswith("package "):
+                  pkg = line.strip().split()[1]
+                  break
+          kotlin = r"""package __PKG__
+
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          class MainActivity : FlutterActivity() {
+              private var channel: MethodChannel? = null
+              private var initialIntent: Intent? = null
+              private val executor = Executors.newSingleThreadExecutor()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (isOpenIntent(intent)) initialIntent = intent
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  channel = MethodChannel(
+                      flutterEngine.dartExecutor.binaryMessenger,
+                      "smakovic_tv/open_file"
+                  )
+                  channel?.setMethodCallHandler { call, result ->
+                      if (call.method == "getInitialIntent") {
+                          val pending = initialIntent
+                          initialIntent = null
+                          if (pending == null) {
+                              result.success(null)
+                          } else {
+                              prepare(pending) { data -> result.success(data) }
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  if (isOpenIntent(intent)) {
+                      prepare(intent) { data ->
+                          channel?.invokeMethod("onOpenFile", data)
+                      }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun intentUri(intent: Intent?): Uri? {
+                  if (intent == null) return null
+                  if (intent.action == Intent.ACTION_SEND) {
+                      return if (Build.VERSION.SDK_INT >= 33) {
+                          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      } else {
+                          intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                      }
+                  }
+                  return intent.data
+              }
+
+              private fun isOpenIntent(intent: Intent?): Boolean {
+                  if (intent == null) return false
+                  if (intent.action != Intent.ACTION_VIEW &&
+                      intent.action != Intent.ACTION_SEND
+                  ) return false
+                  return intentUri(intent) != null
+              }
+
+              private fun prepare(
+                  intent: Intent,
+                  callback: (Map<String, String?>?) -> Unit
+              ) {
+                  executor.execute {
+                      val data = try {
+                          buildData(intent)
+                      } catch (e: Exception) {
+                          null
+                      }
+                      runOnUiThread { callback(data) }
+                  }
+              }
+
+              private fun displayName(uri: Uri): String? {
+                  if (uri.scheme == "content") {
+                      try {
+                          contentResolver.query(
+                              uri,
+                              arrayOf(OpenableColumns.DISPLAY_NAME),
+                              null, null, null
+                          )?.use { cursor ->
+                              if (cursor.moveToFirst()) {
+                                  val idx = cursor.getColumnIndex(
+                                      OpenableColumns.DISPLAY_NAME
+                                  )
+                                  if (idx >= 0) {
+                                      val name = cursor.getString(idx)
+                                      if (!name.isNullOrBlank()) return name
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                          // نكمل باسم من الرابط نفسه.
+                      }
+                  }
+                  val segment = uri.lastPathSegment
+                  if (!segment.isNullOrBlank()) {
+                      return segment.substringAfterLast('/')
+                  }
+                  return null
+              }
+
+              private fun buildData(intent: Intent): Map<String, String?>? {
+                  val uri = intentUri(intent) ?: return null
+                  val name = displayName(uri)
+                  val mime = intent.type ?: try {
+                      contentResolver.getType(uri)
+                  } catch (e: Exception) {
+                      null
+                  }
+                  val scheme = uri.scheme?.lowercase()
+                  if (scheme == "http" || scheme == "https") {
+                      return mapOf(
+                          "uri" to uri.toString(),
+                          "name" to name,
+                          "mime" to mime,
+                          "localPath" to null
+                      )
+                  }
+                  // ملف من الجهاز: ننسخه Streaming لمكان يقدر Dart
+                  // يقراه، لأن روابط content ما بتتفتحش كملف عادي.
+                  var safe = (name ?: "playlist.m3u")
+                      .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                  if (safe.isBlank() || safe == "." || safe == "..") {
+                      safe = "playlist.m3u"
+                  }
+                  val lower = safe.lowercase()
+                  if (!lower.endsWith(".m3u") && !lower.endsWith(".m3u8")) {
+                      safe += if (mime?.contains("mpegurl") == true) {
+                          ".m3u8"
+                      } else {
+                          ".m3u"
+                      }
+                  }
+                  val dir = File(cacheDir, "opened_playlists")
+                  if (!dir.exists()) dir.mkdirs()
+                  val dest = File(
+                      dir,
+                      System.currentTimeMillis().toString() + "_" + safe
+                  )
+                  val input = contentResolver.openInputStream(uri)
+                      ?: return mapOf(
+                          "uri" to uri.toString(),
+                          "name" to name,
+                          "mime" to mime,
+                          "localPath" to null
+                      )
+                  input.use { stream ->
+                      dest.outputStream().use { out ->
+                          val buffer = ByteArray(64 * 1024)
+                          while (true) {
+                              val read = stream.read(buffer)
+                              if (read <= 0) break
+                              out.write(buffer, 0, read)
+                          }
+                      }
+                  }
+                  return mapOf(
+                      "uri" to uri.toString(),
+                      "name" to (name ?: safe),
+                      "mime" to mime,
+                      "localPath" to dest.absolutePath
+                  )
+              }
+          }
+          """
+          main_path.write_text(kotlin.replace("__PKG__", pkg))
+          assert "smakovic_tv/open_file" in main_path.read_text()
+          print("M3U open-file intent + MainActivity OK")
+
           print("Patched OK")
           PYEOF
 
