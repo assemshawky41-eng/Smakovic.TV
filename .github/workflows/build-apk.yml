@@ -125,8 +125,14 @@ jobs:
                              'applicationId = "com.smakovic.smakovic_tv"', s)
                   assert 'com.smakovic.smakovic_tv' in s
                   # توقيع release ثابت بدل debug المتغير كل بناء.
+                  # صيغة سطر التوقيع بتختلف حسب قالب Flutter
+                  # (getByName("debug") أو signingConfigs.debug
+                  # بعلامات مفردة أو مزدوجة، وبمسافات مختلفة)،
+                  # فبنبدل أي صيغة debug بالـregex، ولو مفيش سطر
+                  # توقيع أصلًا بندخله جوه buildTypes.release.
+                  kts = name.endswith('.kts')
                   if 'smakovic-release.p12' not in s:
-                      if name.endswith('.kts'):
+                      if kts:
                           signing = (
                               '    signingConfigs {\n'
                               '        create("release") {\n'
@@ -137,11 +143,6 @@ jobs:
                               '            storeType = "PKCS12"\n'
                               '        }\n'
                               '    }\n')
-                          s = s.replace('    buildTypes {',
-                                        signing + '    buildTypes {', 1)
-                          s = s.replace(
-                              'signingConfig = signingConfigs.getByName("debug")',
-                              'signingConfig = signingConfigs.getByName("release")')
                       else:
                           signing = (
                               '    signingConfigs {\n'
@@ -153,12 +154,28 @@ jobs:
                               '            storeType "PKCS12"\n'
                               '        }\n'
                               '    }\n')
-                          s = s.replace('    buildTypes {',
-                                        signing + '    buildTypes {', 1)
-                          s = s.replace('signingConfig signingConfigs.debug',
-                                        'signingConfig signingConfigs.release')
-                      assert 'smakovic-release.p12' in s, "signing config missing"
-                      assert 'getByName("release")' in s or 'signingConfigs.release' in s, "release signing not applied"
+                      s, n_bt = re.subn(r'(?m)^([ \t]*)buildTypes\s*\{',
+                                        signing + r'\1buildTypes {', s, count=1)
+                      assert n_bt == 1, "buildTypes not found in gradle file"
+                  applied = ('signingConfig = signingConfigs.getByName("release")'
+                             if kts else
+                             'signingConfig signingConfigs.release')
+                  if applied not in s:
+                      s, n_dbg = re.subn(
+                          r'signingConfig\s*=?\s*signingConfigs'
+                          r'(?:\.getByName\(\s*["\']debug["\']\s*\)|\.debug\b)',
+                          applied, s)
+                      if n_dbg == 0:
+                          s, n_rel = re.subn(
+                              r'(buildTypes\s*\{\s*(?:[^{}]*?)release\s*\{)',
+                              r'\1\n            ' + applied, s, count=1)
+                          assert n_rel == 1, "release buildType not found"
+                  assert 'smakovic-release.p12' in s, "signing config missing"
+                  assert applied in s, "release signing not applied"
+                  assert not re.search(
+                      r'signingConfig\s*=?\s*signingConfigs'
+                      r'(?:\.getByName\(\s*["\']debug["\']\s*\)|\.debug\b)', s), \
+                      "debug signing still applied"
                   p.write_text(s)
                   print("minSdk = 21 (Android 5.0+) OK")
                   break
