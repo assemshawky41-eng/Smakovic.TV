@@ -31,7 +31,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.7.2+29';
+const String kAppVersion = '1.7.3+30';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -3701,9 +3701,17 @@ class _PlayerPageState extends State<PlayerPage>
   DateTime? _bufferingSince;
   DateTime? _stableSince;
   DateTime _lastWakelock = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastHoverArm = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _watchdog;
   Timer? _toastTimer;
   Timer? _pipRetryTimer; // إعادة محاولة صامتة والبث واقف في PiP
+  Timer? _errorHideTimer; // كارت الخطأ يختفي لوحده بعد شوية
+  bool _errorDismissed = false; // المستخدم قفل كارت الخطأ بنفسه
+  bool _statusDismissed = false; // المستخدم قفل كارت إعادة الاتصال
+  bool _statusPainted = false; // كارت الحالة اترسم لتعليق الحالي خلاص
+  bool _starting = false; // محاولة تشغيل جارية، ما نتدخلش فوقها
+  Duration _lastProgressPosition = Duration.zero;
+  DateTime? _lastProgressAt; // آخر مرة وقت التشغيل اتحرك فعلًا
   String? _toast;
   String? _error;
   String? _lastPlayError; // وصف خطأ المشغل الخام لتصنيف الكودك
@@ -3743,6 +3751,78 @@ class _PlayerPageState extends State<PlayerPage>
   Playable get _p => _current;
   List<Playable> get _queue => widget.playable.playlist;
   bool get _hasQueue => _queue.length > 1;
+
+  /// القناة شغالة فعلًا؟ على ويندوز المشغل ساعات يعلن خطأ والصورة
+  /// ماشية وراه، فالحكم هنا لحركة وقت التشغيل نفسها مش لعلم الخطأ:
+  /// الوقت بيتحرك من قريب والمشغل بيقول إنه بيشغّل = شغالة،
+  /// وممنوع أي كارت خطأ يطلع فوقها.
+  bool get _actuallyPlaying => _playingNow();
+
+  bool _playingNow({bool includePrev = true}) {
+    final at = _lastProgressAt;
+    if (at == null ||
+        DateTime.now().difference(at) > const Duration(seconds: 5)) {
+      return false;
+    }
+    final controllers = <VideoPlayerController?>[
+      _controller,
+      if (includePrev) _prevController,
+    ];
+    for (final c in controllers) {
+      if (c != null && c.value.isInitialized && c.value.isPlaying) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _noteProgress(VideoPlayerController? c, {bool active = true}) {
+    if (c == null || !c.value.isInitialized) return;
+    final pos = c.value.position;
+    if (pos > _lastProgressPosition) {
+      _lastProgressPosition = pos;
+      _lastProgressAt = DateTime.now();
+    } else if (pos < _lastProgressPosition - const Duration(seconds: 30)) {
+      // قفزة لورا كبيرة (قناة جديدة/استئناف): نبدأ العد من هنا.
+      _lastProgressPosition = pos;
+    }
+    // الصورة ماشية يبقى أي خطأ متسجل قديم وكاذب: نمسحه فورًا.
+    if (active && _error != null && _playingNow(includePrev: false)) {
+      _error = null;
+      _errorDismissed = false;
+      _reconnecting = false;
+      _buffering = false;
+      _reconnectRound = 0;
+      _errorHideTimer?.cancel();
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// تسجيل خطأ للعرض: ما يتسجلش أصلًا والقناة شغالة فعلًا، ولو
+  /// اتسجل الكارت صغير على جنب وبيختفي لوحده بعد ١٢ ثانية.
+  void _setError(String text) {
+    // الحكم للمشغل الحالي نفسه، مش لآخر صورة من القناة اللي قبلها.
+    if (_playingNow(includePrev: false)) {
+      _error = null;
+      _reconnecting = false;
+      _buffering = false;
+      return;
+    }
+    _error = text;
+    _errorDismissed = false;
+    _showControls = true;
+    _errorHideTimer?.cancel();
+    _errorHideTimer = Timer(const Duration(seconds: 12), () {
+      if (mounted && _error != null) {
+        setState(() => _errorDismissed = true);
+      }
+    });
+  }
+
+  void _dismissErrorCard() {
+    _errorHideTimer?.cancel();
+    if (mounted) setState(() => _errorDismissed = true);
+  }
 
   @override
   void initState() {
@@ -4156,6 +4236,7 @@ class _PlayerPageState extends State<PlayerPage>
     bool quiet = false,
   }) async {
     final session = ++_session;
+    _starting = true;
     if (manual) _reconnectRound = 0;
     _userPaused = false;
     _quietStart = quiet;
@@ -4166,9 +4247,15 @@ class _PlayerPageState extends State<PlayerPage>
         _loading = !quiet;
         _buffering = true;
         _error = null;
+        _errorDismissed = false;
+        _statusDismissed = false;
+        _statusPainted = false;
       });
     }
     _playingStarted = false;
+    _errorHideTimer?.cancel();
+    _lastProgressPosition = Duration.zero;
+    _lastProgressAt = null;
     _startWatch
       ..reset()
       ..start();
@@ -4225,6 +4312,7 @@ class _PlayerPageState extends State<PlayerPage>
           seekTo: seekTo, firstAttempt: i == 0);
       if (!mounted || session != _session) return;
       if (ok) {
+        _starting = false;
         _startWatch.stop();
         SignalChecker.instance.mark(url,
             signalStatusForPlayback(_startWatch.elapsedMilliseconds),
@@ -4247,6 +4335,7 @@ class _PlayerPageState extends State<PlayerPage>
         await _tryPlay(_variants.last.url, session,
             seekTo: seekTo, firstAttempt: false)) {
       if (!mounted || session != _session) return;
+      _starting = false;
       _startWatch.stop();
       SignalChecker.instance.mark(url,
           signalStatusForPlayback(_startWatch.elapsedMilliseconds),
@@ -4262,13 +4351,14 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     if (!mounted || session != _session) return;
+    _starting = false;
     SignalChecker.instance
         .mark(url, kSignalDead, _startWatch.elapsedMilliseconds);
     setState(() {
       _loading = false;
       _buffering = false;
       _reconnecting = false;
-      _error = _errorText(url);
+      _setError(_errorText(url));
     });
     _schedulePipSilentRetry();
   }
@@ -4345,6 +4435,8 @@ class _PlayerPageState extends State<PlayerPage>
       }
       await controller.play();
       _playingStarted = true;
+      _lastProgressPosition = controller.value.position;
+      _lastProgressAt = DateTime.now();
       _bufferingSince = null;
       _stableSince = DateTime.now();
       // ما نمسحش المشغل القديم لسه: play() رجعت مش معناها أول صورة
@@ -4477,13 +4569,15 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// إعادة اتصال تلقائية لما البث يفصل أو يعلّق، بمحاولات متدرجة.
   void _scheduleReconnect() {
-    if (!_p.isLive || _userPaused || _reconnecting || _loading) return;
+    if (!_p.isLive || _userPaused || _reconnecting || _loading || _starting) {
+      return;
+    }
     final set = AppSettings.instance;
     if (!set.autoReconnect || _reconnectRound >= set.reconnectAttempts) {
       if (mounted) {
         setState(() {
           _buffering = false;
-          _error = _errorText(_p.url);
+          _setError(_errorText(_p.url));
         });
         _schedulePipSilentRetry();
       }
@@ -4528,9 +4622,13 @@ class _PlayerPageState extends State<PlayerPage>
       _keepScreenOn();
     }
     final c = _controller;
-    if (c == null || !mounted || _loading || _error != null) return;
+    if (c == null || !mounted) return;
+    // حتى لو فيه خطأ متسجل: لو الصورة ماشية نمسحه وما نعملش حاجة.
+    _noteProgress(c);
+    _noteProgress(_prevController, active: false);
+    if (_loading || _error != null) return;
     if (!c.value.isInitialized) return;
-    if (c.value.hasError) {
+    if (c.value.hasError && !_starting && !_playingNow(includePrev: false)) {
       _scheduleReconnect();
       return;
     }
@@ -4584,22 +4682,23 @@ class _PlayerPageState extends State<PlayerPage>
           return;
         }
       }
+      if (bufferingFor >= 4 && !_gentleTried) {
+        // توقف قصير: استئناف خفيف من نفس المشغل بدري، من غير ما
+        // نصفّر عدّاد التعليق — لو ما نفعش إعادة الاتصال تيجي في معادها.
+        _gentleTried = true;
+        _gentleResume();
+      }
       if (bufferingFor >= stallSeconds()) {
-        if (!_gentleTried) {
-          // توقف قصير/متوسط: استئناف خفيف من نفس النقطة الأول،
-          // ونديله مهلة تانية قبل أي إعادة اتصال كاملة.
-          _gentleTried = true;
-          _bufferingSince = DateTime.now();
-          _gentleResume();
-          if (mounted) setState(() {});
-          return;
-        }
         _bufferingSince = null;
         _scheduleReconnect();
         return;
       }
-      // إعادة رسم عشان رسالة التحميل تظهر بعد ثواني مش فورًا.
-      if (mounted && bufferingFor >= 3) setState(() {});
+      // إعادة رسم مرة واحدة بس لما كارت الحالة يستحق يظهر، مش كل
+      // نبضة مراقبة — إعادة البناء المتكررة فوق الفيديو بتتعب ويندوز.
+      if (mounted && bufferingFor >= 3 && !_statusPainted) {
+        _statusPainted = true;
+        setState(() {});
+      }
     }
   }
 
@@ -4649,7 +4748,10 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _showControls = true;
     _showToast('${_index + 1} • ${_p.name} 📺');
-    _start(_p.url);
+    // تنقل سلس: لو فيه صورة شغالة دلوقتي تفضل ظاهرة لحد ما القناة
+    // الجديدة تعرض أول صورة، من غير كارت تحميل يقطع المشاهدة.
+    _start(_p.url,
+        quiet: _controller != null && _controller!.value.isInitialized);
     _loadVariants();
     if (!_panelOpen) _armHide();
   }
@@ -4833,6 +4935,7 @@ class _PlayerPageState extends State<PlayerPage>
   void _onTick() {
     final c = _controller;
     if (c == null) return;
+    _noteProgress(c);
     _syncPipParams();
     // أول صورة حقيقية من المشغل الجديد: دلوقتي بس نشيل القديم اللي
     // كان عارض آخر صورة، ونعيد الرسم عشان الجديد يظهر مكانه.
@@ -4856,15 +4959,19 @@ class _PlayerPageState extends State<PlayerPage>
       _stableSince = null;
     } else if (!buffering && _positionFrozenSince == null) {
       _bufferingSince = null;
+      _statusPainted = false;
       if (c.value.isPlaying) _stableSince ??= DateTime.now();
     }
-    if (c.value.hasError && !_loading) {
+    if (c.value.hasError &&
+        !_loading &&
+        !_starting &&
+        !_playingNow(includePrev: false)) {
       if (_p.isLive) {
         _scheduleReconnect();
       } else if (mounted && _error == null) {
         setState(() {
           _buffering = false;
-          _error = _errorText(_p.url);
+          _setError(_errorText(_p.url));
         });
       }
     }
@@ -5162,6 +5269,7 @@ class _PlayerPageState extends State<PlayerPage>
     _panelScroll.dispose();
     _toastTimer?.cancel();
     _pipRetryTimer?.cancel();
+    _errorHideTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     if (!kIsWeb && Platform.isAndroid) {
       _kPipChannel.setMethodCallHandler(null);
@@ -5241,8 +5349,9 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  /// بطاقة حالة التحميل/إعادة الاتصال فوق آخر صورة: سبب واضح
-  /// وزر إعادة محاولة فورية وخروج، بدل تنبيه صغير على شاشة سودا.
+  /// بطاقة حالة التحميل/إعادة الاتصال: صغيرة على جنب فوق آخر صورة،
+  /// ما تغطيش الشاشة، وليها زرار إغلاق واضح. والقناة شغالة فعلًا
+  /// ما بتطلعش أصلًا (شرط العرض في build).
   Widget _statusCard() {
     final attempts = AppSettings.instance.reconnectAttempts;
     final title = _reconnecting
@@ -5251,69 +5360,87 @@ class _PlayerPageState extends State<PlayerPage>
     final reason = _reconnecting
         ? 'البث وقف لحظيًا — غالبًا النت أو مصدر القناة مش ثابت. '
             'بنحاول نرجعه تلقائيًا'
-            '${attempts > 0 ? ' (محاولة $_reconnectRound من $attempts)' : ''}، '
-            'وآخر صورة ظاهرة قدامك لحد ما يرجع.'
+            '${attempts > 0 ? ' (محاولة $_reconnectRound من $attempts)' : ''}.'
         : (_playingStarted
-            ? 'غالبًا النت أو مصدر القناة مش ثابت، بنظبطه من غير ما نعيد التحميل من الصفر.'
+            ? 'غالبًا النت أو مصدر القناة مش ثابت، بنظبطه من غير إعادة تحميل.'
             : 'بنوصل بمصدر البث، لحظات والقناة تشتغل.');
-    return Center(
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 22),
-        constraints: const BoxConstraints(maxWidth: 520),
-        padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.78),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: kGold.withValues(alpha: 0.55)),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const CircularProgressIndicator(color: Color(0xFF22C55E)),
-            const SizedBox(height: 12),
-            Text(title,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                    fontSize: 19, fontWeight: FontWeight.w900)),
-            const SizedBox(height: 6),
-            Text(_p.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: kGoldLight)),
-            const SizedBox(height: 6),
-            Text(reason,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70)),
-            const SizedBox(height: 14),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 10,
-              runSpacing: 10,
-              children: [
-                FilledButton.icon(
-                  onPressed: () {
-                    _reconnecting = true;
-                    _start(_p.url,
-                        manual: true, quiet: _playingStarted);
-                  },
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('حاول دلوقتي'),
-                ),
-                if (_hasQueue)
-                  FilledButton.tonalIcon(
-                    onPressed: () => _switchChannel(1),
-                    icon: const Icon(Icons.skip_next),
-                    label: const Text('القناة اللي بعدها'),
+    final mq = MediaQuery.of(context);
+    return Positioned(
+      right: 14,
+      bottom: mq.viewPadding.bottom + 96,
+      width: mq.size.width < 400 ? mq.size.width - 28 : 360,
+      child: Material(
+        color: Colors.black.withValues(alpha: 0.82),
+        elevation: 10,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 8, 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: kGold.withValues(alpha: 0.55)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2.5, color: Color(0xFF22C55E)),
                   ),
-                FilledButton.tonalIcon(
-                  onPressed: () => Navigator.pop(context),
-                  icon: const Icon(Icons.arrow_back),
-                  label: const Text('خروج'),
-                ),
-              ],
-            ),
-          ],
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w900)),
+                  ),
+                  IconButton(
+                    tooltip: 'اقفل',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close, size: 20),
+                    onPressed: () =>
+                        setState(() => _statusDismissed = true),
+                  ),
+                ],
+              ),
+              Text('${_p.name} — $reason',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white70)),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () {
+                      _reconnecting = true;
+                      _start(_p.url,
+                          manual: true, quiet: _playingStarted);
+                    },
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('حاول دلوقتي'),
+                  ),
+                  if (_hasQueue)
+                    FilledButton.tonalIcon(
+                      onPressed: () => _switchChannel(1),
+                      icon: const Icon(Icons.skip_next, size: 18),
+                      label: const Text('القناة اللي بعدها'),
+                    ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.arrow_back, size: 18),
+                    label: const Text('خروج'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -5446,8 +5573,14 @@ class _PlayerPageState extends State<PlayerPage>
         onHover: (_) {
           if (!_showControls && mounted) {
             setState(() => _showControls = true);
+            _armHide();
+          } else if (DateTime.now().difference(_lastHoverArm).inSeconds >=
+              2) {
+            // ويندوز بيبعت أحداث حركة كتير جدًا؛ إعادة ضبط المؤقت مع
+            // كل حدث شغل على الفاضي فوق الفيديو.
+            _lastHoverArm = DateTime.now();
+            _armHide();
           }
-          _armHide();
         },
         child: GestureDetector(
         onTap: _toggleControls,
@@ -5473,8 +5606,9 @@ class _PlayerPageState extends State<PlayerPage>
               const ColoredBox(color: Colors.black)
             else
               _playerBackdrop(),
-            if (showPrev) _videoSurface(prev!),
-            if (showActive) _videoSurface(active!),
+            if (showPrev) RepaintBoundary(child: _videoSurface(prev!)),
+            if (showActive)
+              RepaintBoundary(child: _videoSurface(active!)),
             if (!_inPip)
               Positioned(
               top: mq.viewPadding.top + 86,
@@ -5491,6 +5625,8 @@ class _PlayerPageState extends State<PlayerPage>
                                 .inSeconds >=
                             3)) &&
                 _error == null &&
+                !_statusDismissed &&
+                !_actuallyPlaying &&
                 !_inPip)
               _statusCard(),
             if (_toast != null && !_inPip)
@@ -5516,55 +5652,90 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
               ),
-            if (_error != null && !_inPip)
-              Center(
-                child: Container(
-                  margin: const EdgeInsets.all(22),
-                  constraints: const BoxConstraints(maxWidth: 560),
-                  padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.82),
-                    borderRadius: BorderRadius.circular(20),
-                    border:
-                        Border.all(color: kGold.withValues(alpha: 0.55)),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.error_outline, size: 52),
-                      const SizedBox(height: 12),
-                      Text(_error!, textAlign: TextAlign.center),
-                      const SizedBox(height: 16),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        spacing: 10,
-                        runSpacing: 10,
-                        children: [
-                          FilledButton.icon(
-                            onPressed: () => _start(_p.url, manual: true),
-                            icon: const Icon(Icons.refresh),
-                            label: const Text('حاول تاني'),
-                          ),
-                          if (!kIsWeb && Platform.isAndroid)
-                            FilledButton.tonalIcon(
-                              onPressed: _openExternalPlayer,
-                              icon: const Icon(Icons.open_in_new),
-                              label: const Text('مشغل الجهاز'),
+            if (_error != null &&
+                !_errorDismissed &&
+                !_actuallyPlaying &&
+                !_inPip)
+              Positioned(
+                right: 14,
+                bottom: mq.viewPadding.bottom + 96,
+                width: mq.size.width < 400 ? mq.size.width - 28 : 360,
+                child: Material(
+                  color: Colors.black.withValues(alpha: 0.85),
+                  elevation: 10,
+                  borderRadius: BorderRadius.circular(16),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 12),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      border:
+                          Border.all(color: kGold.withValues(alpha: 0.55)),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.error_outline,
+                                size: 22, color: kGoldLight),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text('البث ما اشتغلش',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w900)),
                             ),
-                          if (_hasQueue)
-                            FilledButton.tonalIcon(
-                              onPressed: () => _switchChannel(1),
-                              icon: const Icon(Icons.skip_next),
-                              label: const Text('القناة اللي بعدها'),
+                            IconButton(
+                              tooltip: 'اقفل',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.close, size: 20),
+                              onPressed: _dismissErrorCard,
                             ),
-                          FilledButton.tonalIcon(
-                            onPressed: () => Navigator.pop(context),
-                            icon: const Icon(Icons.arrow_back),
-                            label: const Text('خروج'),
-                          ),
-                        ],
-                      ),
-                    ],
+                          ],
+                        ),
+                        Text(_error!,
+                            maxLines: 4,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                const TextStyle(color: Colors.white70)),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: () =>
+                                  _start(_p.url, manual: true),
+                              icon: const Icon(Icons.refresh, size: 18),
+                              label: const Text('حاول تاني'),
+                            ),
+                            if (!kIsWeb && Platform.isAndroid)
+                              FilledButton.tonalIcon(
+                                onPressed: _openExternalPlayer,
+                                icon: const Icon(Icons.open_in_new,
+                                    size: 18),
+                                label: const Text('مشغل الجهاز'),
+                              ),
+                            if (_hasQueue)
+                              FilledButton.tonalIcon(
+                                onPressed: () => _switchChannel(1),
+                                icon: const Icon(Icons.skip_next,
+                                    size: 18),
+                                label: const Text('القناة اللي بعدها'),
+                              ),
+                            FilledButton.tonalIcon(
+                              onPressed: () => Navigator.pop(context),
+                              icon: const Icon(Icons.arrow_back,
+                                  size: 18),
+                              label: const Text('خروج'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
