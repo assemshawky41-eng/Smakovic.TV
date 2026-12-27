@@ -41,6 +41,69 @@ jobs:
           cp /tmp/keep/pubspec.yaml pubspec.yaml
           mkdir -p assets && cp /tmp/keep/assets/logo.png assets/logo.png
 
+      # توقيع ثابت واحد لكل البناءات: قبل كده كل بناء على GitHub
+      # كان بيوقع بمفتاح debug جديد فأندرويد يرفض التحديث فوق
+      # القديم. المفتاح ده ثابت ومحفوظ هنا عشان التحديث يشتغل
+      # فوق النسخة اللي قبلها من غير حذف، والحسابات والقوائم تفضل.
+      # تنبيه: ده توقيع توزيع مباشر (APK) مش توقيع متجر، والريبو
+      # Public فالمفتاح مش سري؛ لو اتغير أو راح، التحديث هيقف
+      # وهيحتاج حذف القديم مرة. ما تغيّرش المفتاح ده أبدًا.
+      - name: Restore fixed signing key
+        run: |
+          mkdir -p android/app
+          cat > /tmp/signing.b64 <<'SMAKOVIC_SIGNING_B64'
+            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
+          SMAKOVIC_SIGNING_B64
+          base64 -d /tmp/signing.b64 > android/app/smakovic-release.p12
+          test -s android/app/smakovic-release.p12
+          echo "Fixed signing key restored"
+
       - name: Patch Android build
         run: |
           python3 - <<'PYEOF'
@@ -57,6 +120,45 @@ jobs:
                   s, n_min = re.subn(r'minSdk\s*=?\s*(flutter\.minSdkVersion|\d+)', 'minSdk = 21', s)
                   assert n_min == 1, "minSdk not found in gradle file"
                   assert 'minSdk = 21' in s
+                  # اسم الحزمة ثابت دايمًا عشان التحديث يركب فوق القديم.
+                  s = re.sub(r'applicationId\s*=?\s*"[^"]*"',
+                             'applicationId = "com.smakovic.smakovic_tv"', s)
+                  assert 'com.smakovic.smakovic_tv' in s
+                  # توقيع release ثابت بدل debug المتغير كل بناء.
+                  if 'smakovic-release.p12' not in s:
+                      if name.endswith('.kts'):
+                          signing = (
+                              '    signingConfigs {\n'
+                              '        create("release") {\n'
+                              '            storeFile = file("smakovic-release.p12")\n'
+                              '            storePassword = "smakovic-tv-signing"\n'
+                              '            keyAlias = "smakovic"\n'
+                              '            keyPassword = "smakovic-tv-signing"\n'
+                              '            storeType = "PKCS12"\n'
+                              '        }\n'
+                              '    }\n')
+                          s = s.replace('    buildTypes {',
+                                        signing + '    buildTypes {', 1)
+                          s = s.replace(
+                              'signingConfig = signingConfigs.getByName("debug")',
+                              'signingConfig = signingConfigs.getByName("release")')
+                      else:
+                          signing = (
+                              '    signingConfigs {\n'
+                              '        release {\n'
+                              '            storeFile file("smakovic-release.p12")\n'
+                              '            storePassword "smakovic-tv-signing"\n'
+                              '            keyAlias "smakovic"\n'
+                              '            keyPassword "smakovic-tv-signing"\n'
+                              '            storeType "PKCS12"\n'
+                              '        }\n'
+                              '    }\n')
+                          s = s.replace('    buildTypes {',
+                                        signing + '    buildTypes {', 1)
+                          s = s.replace('signingConfig signingConfigs.debug',
+                                        'signingConfig signingConfigs.release')
+                      assert 'smakovic-release.p12' in s, "signing config missing"
+                      assert 'getByName("release")' in s or 'signingConfigs.release' in s, "release signing not applied"
                   p.write_text(s)
                   print("minSdk = 21 (Android 5.0+) OK")
                   break
@@ -101,6 +203,42 @@ jobs:
                   '    <external-files-path name="extfiles" path="." />\n'
                   '    <external-cache-path name="extcache" path="." />\n'
                   '</paths>\n')
+          # صورة داخل صورة (PiP) أندرويد 8+: النشاط يدعمها وقابل
+          # لتغيير الحجم، وتغييرات الشاشة ما تعيدش إنشاءه فالتشغيل
+          # يكمل من غير إعادة تحميل لما يرجع من الشباك الصغير.
+          if m.exists():
+              s = m.read_text()
+              def _pip_attrs(mo):
+                  tag = mo.group(1)
+                  for attr, val in (
+                          ('android:supportsPictureInPicture', 'true'),
+                          ('android:resizeableActivity', 'true')):
+                      if attr in tag:
+                          tag = re.sub(attr + r'="[^"]*"',
+                                       '%s="%s"' % (attr, val), tag)
+                      else:
+                          tag = tag + ' %s="%s"' % (attr, val)
+                  need = ('orientation', 'screenSize',
+                          'smallestScreenSize', 'screenLayout')
+                  cm = re.search(r'android:configChanges="([^"]*)"', tag)
+                  if cm:
+                      have = [x for x in cm.group(1).split('|') if x]
+                      for x in need:
+                          if x not in have:
+                              have.append(x)
+                      tag = tag.replace(cm.group(0),
+                          'android:configChanges="%s"' % '|'.join(have))
+                  else:
+                      tag = tag + (' android:configChanges="'
+                                   + '|'.join(need) + '"')
+                  return tag + mo.group(2)
+              s, n_pip = re.subn(
+                  r'(<activity[^>]*android:name="(?:\.MainActivity|[^"]*MainActivity)"[^>]*)(>)',
+                  _pip_attrs, s, count=1, flags=re.S)
+              assert n_pip == 1, "MainActivity not found for PiP attrs"
+              m.write_text(s)
+              assert 'supportsPictureInPicture="true"' in m.read_text()
+              print("PiP manifest attrs OK")
           # فتح ملفات M3U/M3U8 من مدير الملفات: intent filters
           # للامتدادات وأنواع mime بتاعتها، من file/content/http/https.
           if m.exists():
@@ -178,13 +316,23 @@ jobs:
           kotlin = r"""package __PKG__
 
           import android.app.ActivityManager
+          import android.app.AppOpsManager
+          import android.app.PendingIntent
+          import android.app.PictureInPictureParams
+          import android.app.RemoteAction
+          import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.content.res.Configuration
+          import android.graphics.drawable.Icon
           import android.media.MediaCodecList
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.provider.OpenableColumns
+          import android.util.Rational
           import androidx.core.content.FileProvider
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
@@ -194,12 +342,164 @@ jobs:
 
           class MainActivity : FlutterActivity() {
               private var channel: MethodChannel? = null
+              private var pipChannel: MethodChannel? = null
               private var initialIntent: Intent? = null
               private val executor = Executors.newSingleThreadExecutor()
+              // صورة داخل صورة: الحالة بتيجي من Dart (شغال؟ أبعاد؟
+              // دخول تلقائي؟) والنشاط يدخل الشباك الصغير بنفسه.
+              private var pipAutoEnter = true
+              private var pipPlaying = false
+              private var pipAspectWidth = 16
+              private var pipAspectHeight = 9
+              private var pipReceiverRegistered = false
+              private val pipReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      if (intent.action == packageName + ".PIP_TOGGLE") {
+                          pipChannel?.invokeMethod(
+                              "onPipAction", "togglePlayPause")
+                      }
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   if (isOpenIntent(intent)) initialIntent = intent
+                  try {
+                      val filter = IntentFilter(packageName + ".PIP_TOGGLE")
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          registerReceiver(
+                              pipReceiver, filter,
+                              Context.RECEIVER_NOT_EXPORTED)
+                      } else {
+                          registerReceiver(pipReceiver, filter)
+                      }
+                      pipReceiverRegistered = true
+                  } catch (e: Exception) {
+                  }
+              }
+
+              override fun onDestroy() {
+                  if (pipReceiverRegistered) {
+                      try {
+                          unregisterReceiver(pipReceiver)
+                      } catch (e: Exception) {
+                      }
+                      pipReceiverRegistered = false
+                  }
+                  super.onDestroy()
+              }
+
+              // الخروج من البرنامج والقناة شغالة: دخول PiP تلقائيًا
+              // على أندرويد 8-11، ومن 12 النظام نفسه بيعملها
+              // بـsetAutoEnterEnabled فمش بنكررها هنا.
+              override fun onUserLeaveHint() {
+                  super.onUserLeaveHint()
+                  if (pipAutoEnter && pipPlaying &&
+                      Build.VERSION.SDK_INT in 26..30
+                  ) {
+                      enterPip()
+                  }
+              }
+
+              override fun onPictureInPictureModeChanged(
+                  isInPictureInPictureMode: Boolean,
+                  newConfig: Configuration
+              ) {
+                  super.onPictureInPictureModeChanged(
+                      isInPictureInPictureMode, newConfig)
+                  pipChannel?.invokeMethod(
+                      "onPipModeChanged", isInPictureInPictureMode)
+                  if (isInPictureInPictureMode) refreshPipParams()
+              }
+
+              private fun pipSupported(): Boolean {
+                  if (Build.VERSION.SDK_INT < 26) return false
+                  return try {
+                      packageManager.hasSystemFeature(
+                          PackageManager.FEATURE_PICTURE_IN_PICTURE)
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              private fun pipAllowed(): Boolean {
+                  if (Build.VERSION.SDK_INT < 26) return false
+                  return try {
+                      val ops = getSystemService(Context.APP_OPS_SERVICE)
+                          as AppOpsManager
+                      ops.checkOpNoThrow(
+                          AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
+                          android.os.Process.myUid(), packageName
+                      ) == AppOpsManager.MODE_ALLOWED
+                  } catch (e: Exception) {
+                      true
+                  }
+              }
+
+              private fun buildPipParams(): PictureInPictureParams? {
+                  if (Build.VERSION.SDK_INT < 26) return null
+                  // حدود أندرويد لنسبة العرض: 0.418 لحد 2.39.
+                  var w = pipAspectWidth.coerceAtLeast(1)
+                  var h = pipAspectHeight.coerceAtLeast(1)
+                  val ratio = w.toDouble() / h.toDouble()
+                  if (ratio > 2.39) {
+                      w = 239
+                      h = 100
+                  } else if (ratio < 0.418) {
+                      w = 100
+                      h = 239
+                  }
+                  val builder = PictureInPictureParams.Builder()
+                      .setAspectRatio(Rational(w, h))
+                  try {
+                      val toggle = Intent(packageName + ".PIP_TOGGLE")
+                          .setPackage(packageName)
+                      var flags = PendingIntent.FLAG_UPDATE_CURRENT
+                      if (Build.VERSION.SDK_INT >= 23) {
+                          flags = flags or PendingIntent.FLAG_IMMUTABLE
+                      }
+                      val pending = PendingIntent.getBroadcast(
+                          this, 7, toggle, flags)
+                      val icon = Icon.createWithResource(
+                          this,
+                          if (pipPlaying) {
+                              android.R.drawable.ic_media_pause
+                          } else {
+                              android.R.drawable.ic_media_play
+                          })
+                      val title = if (pipPlaying) "إيقاف" else "تشغيل"
+                      builder.setActions(
+                          listOf(RemoteAction(icon, title, title, pending)))
+                  } catch (e: Exception) {
+                      // زرار التشغيل/الإيقاف إضافة، مش شرط للدخول.
+                  }
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      builder.setAutoEnterEnabled(pipAutoEnter && pipPlaying)
+                      builder.setSeamlessResizeEnabled(false)
+                  }
+                  return builder.build()
+              }
+
+              private fun refreshPipParams() {
+                  if (Build.VERSION.SDK_INT < 26 || !pipSupported()) return
+                  try {
+                      val params = buildPipParams() ?: return
+                      setPictureInPictureParams(params)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              // ok / unsupported (أقل من أندرويد 8 أو الجهاز ما
+              // بيدعمش) / disabled (مقفولة من إعدادات الجهاز) / error
+              private fun enterPip(): String {
+                  if (!pipSupported()) return "unsupported"
+                  if (!pipAllowed()) return "disabled"
+                  return try {
+                      val params = buildPipParams() ?: return "unsupported"
+                      if (enterPictureInPictureMode(params)) "ok" else "error"
+                  } catch (e: Exception) {
+                      "error"
+                  }
               }
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -225,6 +525,30 @@ jobs:
                           }
                       } else {
                           result.notImplemented()
+                      }
+                  }
+                  pipChannel = MethodChannel(
+                      flutterEngine.dartExecutor.binaryMessenger,
+                      "smakovic_tv/pip"
+                  )
+                  pipChannel?.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "setPipParams" -> {
+                              pipAutoEnter =
+                                  call.argument<Boolean>("autoEnter") ?: true
+                              pipPlaying =
+                                  call.argument<Boolean>("playing") ?: false
+                              pipAspectWidth =
+                                  call.argument<Int>("aspectWidth") ?: 16
+                              pipAspectHeight =
+                                  call.argument<Int>("aspectHeight") ?: 9
+                              refreshPipParams()
+                              result.success(null)
+                          }
+                          "enterPip" -> result.success(enterPip())
+                          "isPipSupported" ->
+                              result.success(pipSupported())
+                          else -> result.notImplemented()
                       }
                   }
               }
@@ -441,6 +765,7 @@ jobs:
           """
           main_path.write_text(kotlin.replace("__PKG__", pkg))
           assert "smakovic_tv/open_file" in main_path.read_text()
+          assert "smakovic_tv/pip" in main_path.read_text()
           print("M3U open-file intent + MainActivity OK")
 
           print("Patched OK")
@@ -476,6 +801,15 @@ jobs:
           name: build-log
           if-no-files-found: ignore
           path: build.log
+
+      - name: Verify APK signature is the fixed one
+        if: success()
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
+          grep -qi "A7813C61136E429DF58E282ECF1D36E57933CC626C396E849DB8310275929A91" /tmp/certs.txt
+          echo "APK signed with the fixed Smakovic TV key OK"
 
       - name: Upload APK artifact
         if: success()
