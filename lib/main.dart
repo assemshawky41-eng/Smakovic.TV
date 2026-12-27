@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.4.1+12';
+const String kAppVersion = '1.4.2+13';
 
 /// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
 /// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
@@ -664,6 +664,8 @@ Future<M3uFetchResult> parseM3uLinesToTemp(
   String source = '',
   M3uProgressCallback? onProgress,
   int Function()? bytesSoFar,
+  PlaylistCancelToken? cancelToken,
+  Duration idleTimeout = const Duration(seconds: 60),
 }) async {
   final writer = await M3uTempWriter.create();
   final parser = M3uStreamParser(
@@ -674,9 +676,31 @@ Future<M3uFetchResult> parseM3uLinesToTemp(
   var sawMeaningful = false;
   var lineNo = 0;
   try {
-    await for (final raw in lines) {
+    // مهلة خمول: لو مفيش سطر جديد وصل في المهلة دي بنوقف برسالة
+    // واضحة بدل تعليق لا نهائي. القائمة الكبيرة بتكمل طول ما
+    // السطور بتوصل، فده مش حد لحجمها.
+    final timedLines = lines.timeout(idleTimeout, onTimeout: (sink) {
+      sink.addError(const PlaylistFetchException(
+          'السيرفر وقف يبعت في نص القائمة. اتأكد من النت وجرّب تاني.'));
+      sink.close();
+    });
+    await for (final raw in timedLines) {
       lineNo++;
+      if (lineNo % 500 == 1) cancelToken?.throwIfCancelled();
       final line = raw.trim();
+      // بث HLS مباشر (master/media playlist): بنتعرف عليه من أول
+      // سطر #EXT-X- قبل ما يتحلل كقنوات، ونوقف القراءة فورًا
+      // بدل انتظار باقي الرد أو مهلة الخمول.
+      if (!parser.sawExtInf && line.toUpperCase().startsWith('#EXT-X-')) {
+        await writer.abort();
+        return M3uFetchResult(
+          count: 0,
+          epgUrl: '',
+          source: source,
+          tempPath: '',
+          isHlsStream: true,
+        );
+      }
       if (line.isNotEmpty && !sawMeaningful) {
         sawMeaningful = true;
         final lower = line.toLowerCase();
@@ -690,17 +714,6 @@ Future<M3uFetchResult> parseM3uLinesToTemp(
         }
       }
       parser.addLine(raw);
-      if (parser.sawHlsMarker && !parser.sawExtInf) {
-        // بث HLS مباشر (قناة واحدة) مش قائمة.
-        await writer.abort();
-        return M3uFetchResult(
-          count: 0,
-          epgUrl: '',
-          source: source,
-          tempPath: '',
-          isHlsStream: true,
-        );
-      }
       if (lineNo % 2000 == 0) {
         onProgress?.call(bytesSoFar?.call() ?? 0, parser.count);
         // تنفيس للواجهة عشان ما تهنجش مع القوائم الضخمة.
@@ -797,6 +810,39 @@ List<Uri> playlistUrlCandidates(Uri uri) {
   return out;
 }
 
+/// إلغاء استيراد قائمة: زرار الإلغاء في شاشة الاستيراد بيقفّل
+/// الاتصال فورًا بدل ما المستخدم يستنى مهلة أو تعليق.
+class PlaylistCancelToken {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
+  bool get isCancelled => _cancelled;
+  void onCancel(void Function() f) {
+    if (_cancelled) {
+      f();
+    } else {
+      _listeners.add(f);
+    }
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final f in List<void Function()>.from(_listeners)) {
+      try {
+        f();
+      } catch (_) {}
+    }
+    _listeners.clear();
+  }
+
+  void throwIfCancelled() {
+    if (_cancelled) {
+      throw const PlaylistFetchException(
+          'اتلغى الاستيراد. القائمة اللي كانت محفوظة زي ما هي ما اتغيرتش.');
+    }
+  }
+}
+
 class PlaylistFetchException implements Exception {
   final String message;
   const PlaylistFetchException(this.message);
@@ -820,31 +866,72 @@ String _httpStatusArabic(int code) {
 /// فك gzip لو المحتوى مضغوط من غير هيدر (بيتعرف من أول بايتين)،
 /// مع عدّ البايتات للتقدم. كله Streaming من غير حد لحجم القائمة.
 Stream<List<int>> _maybeGunzip(
-    Stream<List<int>> input, void Function(int total) onBytes) async* {
-  final iterator = StreamIterator<List<int>>(input);
-  final head = <int>[];
-  while (head.length < 2 && await iterator.moveNext()) {
-    head.addAll(iterator.current);
-  }
-  Stream<List<int>> rest() async* {
-    var total = 0;
-    if (head.isNotEmpty) {
-      total += head.length;
-      onBytes(total);
-      yield head;
-    }
-    while (await iterator.moveNext()) {
-      total += iterator.current.length;
-      onBytes(total);
-      yield iterator.current;
+    Stream<List<int>> input, void Function(int total) onBytes) {
+  // Controller صريح بدل async* + StreamIterator: إلغاء الاشتراك
+  // (زي لما نكتشف بث HLS مباشر من أول سطر) بيقفّل مصدر الشبكة
+  // فورًا، ومش بيستنى البايت الجاي من سيرفر ممكن يفضل فاتح
+  // الاتصال — ده كان سبب تعليق استيراد رابط M3U8 المباشر.
+  late StreamController<List<int>> out;
+  StreamSubscription<List<int>>? sub;
+  Sink<List<int>>? decoderSink;
+  var head = <int>[];
+  var decided = false;
+  var total = 0;
+
+  void emit(List<int> chunk) {
+    if (chunk.isEmpty) return;
+    total += chunk.length;
+    onBytes(total);
+    if (decoderSink != null) {
+      decoderSink!.add(chunk);
+    } else if (!out.isClosed) {
+      out.add(chunk);
     }
   }
 
-  if (head.length > 1 && head[0] == 0x1f && head[1] == 0x8b) {
-    yield* rest().transform(gzip.decoder);
-  } else {
-    yield* rest();
-  }
+  out = StreamController<List<int>>(
+    onListen: () {
+      sub = input.listen(
+        (chunk) {
+          if (!decided) {
+            head.addAll(chunk);
+            if (head.length < 2) return;
+            decided = true;
+            if (head[0] == 0x1f && head[1] == 0x8b) {
+              decoderSink = gzip.decoder.startChunkedConversion(out.sink);
+            }
+            final first = head;
+            head = <int>[];
+            emit(first);
+            return;
+          }
+          emit(chunk);
+        },
+        onError: (Object e, StackTrace st) {
+          if (!out.isClosed) out.addError(e, st);
+        },
+        onDone: () {
+          if (!decided) {
+            decided = true;
+            final rest = head;
+            head = <int>[];
+            emit(rest);
+          }
+          if (decoderSink != null) {
+            decoderSink!.close();
+          } else if (!out.isClosed) {
+            out.close();
+          }
+        },
+      );
+    },
+    onPause: () => sub?.pause(),
+    onResume: () => sub?.resume(),
+    onCancel: () async {
+      await sub?.cancel();
+    },
+  );
+  return out.stream;
 }
 
 /// جلب قائمة من رابط واحد Streaming: متابعة إعادة التوجيه يدويًا،
@@ -854,6 +941,7 @@ Future<M3uFetchResult> _fetchPlaylistOnce(
   bool acceptBadCert = false,
   String preferredName = '',
   M3uProgressCallback? onProgress,
+  PlaylistCancelToken? cancelToken,
 }) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 20)
@@ -864,7 +952,10 @@ Future<M3uFetchResult> _fetchPlaylistOnce(
     // وبعد ما المحاولة العادية فشلت بسبب الشهادة.
     client.badCertificateCallback = (cert, host, port) => host == uri.host;
   }
+  // زرار الإلغاء بيقفّل الاتصال نفسه فورًا.
+  cancelToken?.onCancel(() => client.close(force: true));
   try {
+    cancelToken?.throwIfCancelled();
     var current = uri;
     for (var hop = 0; hop <= 6; hop++) {
       final request =
@@ -908,7 +999,7 @@ Future<M3uFetchResult> _fetchPlaylistOnce(
       // مهلة خمول بس (مش مهلة إجمالية): القائمة مهما كبرت تكمل
       // طول ما البايتات بتوصل.
       final lines = _maybeGunzip(
-        response.timeout(const Duration(seconds: 180)),
+        response.timeout(const Duration(seconds: 60)),
         (total) => bytes = total,
       ).transform(decoder).transform(const LineSplitter());
       final result = await parseM3uLinesToTemp(
@@ -916,6 +1007,7 @@ Future<M3uFetchResult> _fetchPlaylistOnce(
         baseUrl: current.toString(),
         onProgress: onProgress,
         bytesSoFar: () => bytes,
+        cancelToken: cancelToken,
       );
       if (result.isHlsStream) {
         // بث M3U8 مباشر: قناة واحدة بنفس مميزات M3U.
@@ -946,6 +1038,7 @@ Future<M3uFetchResult> fetchM3uFromUrl(
   String rawUrl, {
   String preferredName = '',
   M3uProgressCallback? onProgress,
+  PlaylistCancelToken? cancelToken,
 }) async {
   final urlText = normalizePlaylistUrl(rawUrl);
   final uri = Uri.tryParse(urlText);
@@ -959,11 +1052,13 @@ Future<M3uFetchResult> fetchM3uFromUrl(
   for (final candidate in playlistUrlCandidates(uri)) {
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
+        cancelToken?.throwIfCancelled();
         return await _fetchPlaylistOnce(
           candidate,
           acceptBadCert: attempt == 1,
           preferredName: preferredName,
           onProgress: onProgress,
+          cancelToken: cancelToken,
         );
       } on HandshakeException {
         if (attempt == 0) continue; // محاولة تانية بقبول شهادة السيرفر
@@ -974,15 +1069,19 @@ Future<M3uFetchResult> fetchM3uFromUrl(
         lastError = const PlaylistFetchException(
             'مشكلة في اتصال الأمان بالسيرفر (HTTPS). جرّب نفس الرابط بـ http بدل https لو اشتراكك بيدعمه.');
       } on PlaylistFetchException catch (e) {
+        if (cancelToken?.isCancelled ?? false) rethrow;
         lastError = e;
         break; // جرّب الرابط البديل (get.php المعدّل) لو موجود
       } on SocketException {
+        cancelToken?.throwIfCancelled();
         throw const PlaylistFetchException(
             'مش عارفين نوصل للسيرفر. اتأكد إن النت واصل وإن عنوان السيرفر في الرابط صح.');
       } on TimeoutException {
+        cancelToken?.throwIfCancelled();
         throw const PlaylistFetchException(
             'السيرفر اتأخر أوي في الرد. اتأكد من النت وجرّب تاني، القوائم الكبيرة بتاخد وقت.');
       } on HttpException {
+        cancelToken?.throwIfCancelled();
         lastError = const PlaylistFetchException(
             'الاتصال بالسيرفر اتقطع قبل ما القائمة توصل. جرّب تاني.');
         break;
@@ -3326,6 +3425,7 @@ class _M3uImportPageState extends State<M3uImportPage> {
   bool _loading = false;
   String? _error;
   String? _progress;
+  PlaylistCancelToken? _cancelToken;
   DateTime _lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
@@ -3374,10 +3474,12 @@ class _M3uImportPageState extends State<M3uImportPage> {
       return;
     }
     try {
+      _cancelToken = PlaylistCancelToken();
       final fetched = await parseM3uLinesToTemp(
         Stream<String>.fromIterable(const LineSplitter().convert(text)),
         source: source,
         onProgress: _onProgress,
+        cancelToken: _cancelToken,
       );
       _popResult(fetched, '');
     } on PlaylistFetchException catch (e) {
@@ -3405,11 +3507,13 @@ class _M3uImportPageState extends State<M3uImportPage> {
       _error = null;
       _progress = 'بيتصل بالسيرفر…';
     });
+    _cancelToken = PlaylistCancelToken();
     try {
       final fetched = await fetchM3uFromUrl(
         urlText,
         preferredName: _name.text.trim(),
         onProgress: _onProgress,
+        cancelToken: _cancelToken,
       );
       _popResult(fetched, urlText);
     } on PlaylistFetchException catch (e) {
@@ -3476,11 +3580,13 @@ class _M3uImportPageState extends State<M3uImportPage> {
             })
             .transform(const Utf8Decoder(allowMalformed: true))
             .transform(const LineSplitter());
+        _cancelToken = PlaylistCancelToken();
         fetched = await parseM3uLinesToTemp(
           lines,
           source: 'ملف ${file.name}',
           onProgress: _onProgress,
           bytesSoFar: () => bytes,
+          cancelToken: _cancelToken,
         );
       } else if (file.bytes != null) {
         final text = utf8.decode(file.bytes!, allowMalformed: true);
@@ -3616,6 +3722,15 @@ class _M3uImportPageState extends State<M3uImportPage> {
             Text(
               _progress ?? 'بيجيب القائمة…',
               style: const TextStyle(color: Colors.white70),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () {
+                _cancelToken?.cancel();
+                setState(() => _progress = 'بيتلغي الاستيراد…');
+              },
+              icon: const Icon(Icons.close),
+              label: const Text('إلغاء الاستيراد'),
             ),
           ],
           const SizedBox(height: 20),
