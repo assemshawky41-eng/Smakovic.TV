@@ -8869,8 +8869,11 @@ class _CatalogSectionState extends State<_CatalogSection> {
   /// فالقوائم الضخمة ما تعلّقش، والفحص للظاهر بس.
   Widget _foldersView(List<XtreamItem> visible, _Screen screen) {
     // التجميع بيتحسب مرة واحدة لنفس القائمة، مش مع كل إعادة رسم.
-    var groups = _folderGroupsCache;
-    if (groups == null || !identical(_folderGroupsFor, visible)) {
+    final Map<String, List<XtreamItem>> groups;
+    final cachedGroups = _folderGroupsCache;
+    if (cachedGroups != null && identical(_folderGroupsFor, visible)) {
+      groups = cachedGroups;
+    } else {
       groups = <String, List<XtreamItem>>{};
       for (final item in visible) {
         final name = item.groupName.isEmpty ? 'قنوات' : item.groupName;
