@@ -31,7 +31,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.7.1+28';
+const String kAppVersion = '1.7.2+29';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -3388,6 +3388,14 @@ class _HomePageState extends State<HomePage> implements RemoteTarget {
                         icon: const Icon(Icons.folder_open, color: kGold),
                       ),
                       IconButton(
+                        tooltip: 'مباريات اليوم ⚽',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                              builder: (_) => const MatchesTodayPage()),
+                        ),
+                        icon: const Icon(Icons.sports_soccer, color: kGold),
+                      ),
+                      IconButton(
                         tooltip: 'ريموت الموبايل 📱',
                         onPressed: () => Navigator.of(context).push(
                           MaterialPageRoute(
@@ -3559,6 +3567,18 @@ class _HomePageState extends State<HomePage> implements RemoteTarget {
                               ? 'قوائم M3U/M3U8 📂 ضيف قائمتك'
                               : '📂 ${_userM3uName ?? 'قائمتي'} • ${_userChannels.length}'
                                   '${_m3uListsCount > 1 ? ' • $_m3uListsCount قوائم' : ''}'),
+                        ),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            minimumSize: Size(
+                                screen.isPhone ? 170 : 220, 48),
+                          ),
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const MatchesTodayPage()),
+                          ),
+                          icon: const Icon(Icons.sports_soccer),
+                          label: const Text('مباريات اليوم ⚽'),
                         ),
                       ],
                     ),
@@ -8454,6 +8474,13 @@ class _IptvPageState extends State<IptvPage> {
             onPressed: _showAccounts,
           ),
           IconButton(
+            tooltip: 'مباريات اليوم ⚽',
+            icon: const Icon(Icons.sports_soccer),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const MatchesTodayPage()),
+            ),
+          ),
+          IconButton(
             tooltip: 'الإعدادات ⚙️',
             icon: const Icon(Icons.settings),
             onPressed: () async {
@@ -11715,6 +11742,815 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
               ),
             ),
+    );
+  }
+}
+
+
+// ===== مباريات اليوم ⚽ =====
+// قائمة مباريات اليوم من مصدر مجاني من غير مفتاح مدفوع، وبتتحدث
+// كل يوم لوحدها (الكاش مربوط بتاريخ اليوم) وفيه تحديث يدوي.
+// المصدر الأساسي: لوحات نتائج ESPN العامة (من غير مفتاح ولا حساب)،
+// ولو وقعت بنرجع لـ TheSportsDB المجاني. المواعيد بتتعرض بالتوقيت
+// المحلي للجهاز. ملحوظة بصراحة: مصدر ESPN العام غير رسمي وممكن
+// يتغير من غير إشعار، عشان كده فيه مصدر احتياطي ورسالة خطأ واضحة.
+
+class _MatchItem {
+  final String league;
+  final String home;
+  final String away;
+  final String homeLogo;
+  final String awayLogo;
+  final String venue;
+  final String state; // pre | in | post | other
+  final String statusText;
+  final String homeScore;
+  final String awayScore;
+  final DateTime kickoff; // بالتوقيت المحلي
+  const _MatchItem({
+    required this.league,
+    required this.home,
+    required this.away,
+    this.homeLogo = '',
+    this.awayLogo = '',
+    this.venue = '',
+    required this.state,
+    required this.statusText,
+    this.homeScore = '',
+    this.awayScore = '',
+    required this.kickoff,
+  });
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'league': league,
+        'home': home,
+        'away': away,
+        'homeLogo': homeLogo,
+        'awayLogo': awayLogo,
+        'venue': venue,
+        'state': state,
+        'statusText': statusText,
+        'homeScore': homeScore,
+        'awayScore': awayScore,
+        'kickoff': kickoff.toIso8601String(),
+      };
+
+  static _MatchItem? fromJson(Object? v) {
+    if (v is! Map) return null;
+    final kickoff = DateTime.tryParse((v['kickoff'] ?? '').toString());
+    final home = (v['home'] ?? '').toString().trim();
+    final away = (v['away'] ?? '').toString().trim();
+    if (kickoff == null || home.isEmpty || away.isEmpty) return null;
+    return _MatchItem(
+      league: (v['league'] ?? 'مباريات').toString(),
+      home: home,
+      away: away,
+      homeLogo: (v['homeLogo'] ?? '').toString(),
+      awayLogo: (v['awayLogo'] ?? '').toString(),
+      venue: (v['venue'] ?? '').toString(),
+      state: (v['state'] ?? 'pre').toString(),
+      statusText: (v['statusText'] ?? '').toString(),
+      homeScore: (v['homeScore'] ?? '').toString(),
+      awayScore: (v['awayScore'] ?? '').toString(),
+      kickoff: kickoff,
+    );
+  }
+}
+
+/// الدوريات اللي بنجيب مبارياتها: كود ESPN + الاسم بالعربي.
+const List<List<String>> _kMatchLeagues = <List<String>>[
+  <String>['eng.1', 'الدوري الإنجليزي'],
+  <String>['esp.1', 'الدوري الإسباني'],
+  <String>['ger.1', 'الدوري الألماني'],
+  <String>['ita.1', 'الدوري الإيطالي'],
+  <String>['fra.1', 'الدوري الفرنسي'],
+  <String>['uefa.champions', 'دوري أبطال أوروبا'],
+  <String>['uefa.europa', 'الدوري الأوروبي'],
+  <String>['egy.1', 'الدوري المصري'],
+  <String>['sau.1', 'الدوري السعودي'],
+  <String>['mar.1', 'الدوري المغربي'],
+  <String>['qat.1', 'الدوري القطري'],
+  <String>['tur.1', 'الدوري التركي'],
+  <String>['ned.1', 'الدوري الهولندي'],
+  <String>['por.1', 'الدوري البرتغالي'],
+  <String>['fifa.world', 'كأس العالم'],
+];
+
+String _matchDateKey(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-'
+    '${d.month.toString().padLeft(2, '0')}-'
+    '${d.day.toString().padLeft(2, '0')}';
+
+Future<Object?> _matchGetJson(Uri uri) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..userAgent = 'SmakovicTV/$kAppVersion';
+  try {
+    final req = await client.getUrl(uri).timeout(
+          const Duration(seconds: 12),
+        );
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    final res = await req.close().timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) {
+      try {
+        await res.drain<void>();
+      } catch (_) {}
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    final body = await res
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 15));
+    return jsonDecode(body);
+  } finally {
+    client.close(force: true);
+  }
+}
+
+String _matchStatusArabic(String state, String description, String detail) {
+  final d = description.toLowerCase();
+  if (d.contains('postpon')) return 'مؤجلة ⏸️';
+  if (d.contains('cancel')) return 'ملغية ❌';
+  if (state == 'in') {
+    return detail.trim().isEmpty ? 'مباشر 🔴' : 'مباشر 🔴 $detail';
+  }
+  if (state == 'post') return 'انتهت ✅';
+  if (state == 'pre') return 'لم تبدأ 🕐';
+  return description.trim().isEmpty ? 'لم تبدأ 🕐' : description;
+}
+
+/// مباريات دوري واحد من ESPN ليومين بيغطوا اليوم المحلي كله،
+/// وبعدين بنفلتر على تاريخ الجهاز المحلي بالظبط.
+Future<List<_MatchItem>> _fetchEspnLeague(
+    String slug, String leagueName, List<String> dates, DateTime today) async {
+  final out = <_MatchItem>[];
+  for (final date in dates) {
+    final uri = Uri.parse(
+        'https://site.api.espn.com/apis/site/v2/sports/soccer/$slug/scoreboard?dates=$date&limit=100');
+    final data = await _matchGetJson(uri);
+    if (data is! Map) continue;
+    final events = data['events'];
+    if (events is! List) continue;
+    for (final raw in events) {
+      if (raw is! Map) continue;
+      final kickoffUtc = DateTime.tryParse((raw['date'] ?? '').toString());
+      if (kickoffUtc == null) continue;
+      final kickoff = kickoffUtc.toLocal();
+      if (kickoff.year != today.year ||
+          kickoff.month != today.month ||
+          kickoff.day != today.day) {
+        continue;
+      }
+      final comps = raw['competitions'];
+      if (comps is! List || comps.isEmpty || comps.first is! Map) continue;
+      final comp = comps.first as Map;
+      final competitors = comp['competitors'];
+      if (competitors is! List || competitors.length < 2) continue;
+      Map? homeC;
+      Map? awayC;
+      for (final c in competitors) {
+        if (c is! Map) continue;
+        if (c['homeAway'] == 'home') homeC = c;
+        if (c['homeAway'] == 'away') awayC = c;
+      }
+      homeC ??= competitors[0] is Map ? competitors[0] as Map : null;
+      awayC ??= competitors[1] is Map ? competitors[1] as Map : null;
+      if (homeC == null || awayC == null) continue;
+      String teamName(Map c) {
+        final team = c['team'];
+        if (team is! Map) return '';
+        final name = (team['displayName'] ?? '').toString().trim();
+        if (name.isNotEmpty) return name;
+        return (team['shortDisplayName'] ?? '').toString().trim();
+      }
+
+      String teamLogo(Map c) {
+        final team = c['team'];
+        if (team is! Map) return '';
+        return (team['logo'] ?? '').toString().trim();
+      }
+
+      final home = teamName(homeC);
+      final away = teamName(awayC);
+      if (home.isEmpty || away.isEmpty) continue;
+      var state = 'pre';
+      var description = '';
+      var detail = '';
+      final status = raw['status'];
+      if (status is Map && status['type'] is Map) {
+        final type = status['type'] as Map;
+        state = (type['state'] ?? 'pre').toString();
+        description = (type['description'] ?? '').toString();
+        detail = (type['shortDetail'] ?? type['detail'] ?? '').toString();
+      }
+      var venue = '';
+      if (comp['venue'] is Map) {
+        venue = ((comp['venue'] as Map)['fullName'] ?? '').toString().trim();
+      }
+      out.add(_MatchItem(
+        league: leagueName,
+        home: home,
+        away: away,
+        homeLogo: teamLogo(homeC),
+        awayLogo: teamLogo(awayC),
+        venue: venue,
+        state: state,
+        statusText: _matchStatusArabic(state, description, detail),
+        homeScore: (homeC['score'] ?? '').toString().trim(),
+        awayScore: (awayC['score'] ?? '').toString().trim(),
+        kickoff: kickoff,
+      ));
+    }
+  }
+  return out;
+}
+
+/// احتياطي مجاني: TheSportsDB بمفتاحه المجاني العام (123).
+Future<List<_MatchItem>> _fetchSportsDbFallback(DateTime today) async {
+  final startUtc = DateTime(today.year, today.month, today.day).toUtc();
+  final endUtc = startUtc.add(const Duration(days: 1));
+  final dates = <String>{
+    _matchDateKey(startUtc),
+    _matchDateKey(endUtc.subtract(const Duration(seconds: 1))),
+  };
+  final out = <_MatchItem>[];
+  for (final date in dates) {
+    final uri = Uri.parse(
+        'https://www.thesportsdb.com/api/v1/json/123/eventsday.php?d=$date&s=Soccer');
+    final data = await _matchGetJson(uri);
+    if (data is! Map) continue;
+    final events = data['events'];
+    if (events is! List) continue;
+    for (final raw in events) {
+      if (raw is! Map) continue;
+      var ts = (raw['strTimestamp'] ?? '').toString().trim();
+      if (ts.isEmpty) {
+        final d = (raw['dateEvent'] ?? '').toString().trim();
+        final t = (raw['strTime'] ?? '').toString().trim();
+        if (d.isEmpty) continue;
+        ts = t.isEmpty ? d : '${d}T$t';
+      }
+      if (!ts.endsWith('Z')) ts = '${ts}Z';
+      final kickoffUtc = DateTime.tryParse(ts);
+      if (kickoffUtc == null) continue;
+      final kickoff = kickoffUtc.toLocal();
+      if (kickoff.year != today.year ||
+          kickoff.month != today.month ||
+          kickoff.day != today.day) {
+        continue;
+      }
+      final home = (raw['strHomeTeam'] ?? '').toString().trim();
+      final away = (raw['strAwayTeam'] ?? '').toString().trim();
+      if (home.isEmpty || away.isEmpty) continue;
+      final homeScore = (raw['intHomeScore'] ?? '').toString().trim();
+      final awayScore = (raw['intAwayScore'] ?? '').toString().trim();
+      final statusRaw = (raw['strStatus'] ?? '').toString().trim();
+      final finished = statusRaw.toUpperCase() == 'FT' ||
+          statusRaw.toLowerCase().contains('finish');
+      final started = homeScore.isNotEmpty && awayScore.isNotEmpty;
+      out.add(_MatchItem(
+        league: (raw['strLeague'] ?? 'مباريات').toString().trim(),
+        home: home,
+        away: away,
+        homeLogo: (raw['strHomeTeamBadge'] ?? '').toString().trim(),
+        awayLogo: (raw['strAwayTeamBadge'] ?? '').toString().trim(),
+        venue: (raw['strVenue'] ?? '').toString().trim(),
+        state: finished ? 'post' : (started ? 'in' : 'pre'),
+        statusText: finished
+            ? 'انتهت ✅'
+            : (started ? 'مباشر 🔴' : 'لم تبدأ 🕐'),
+        homeScore: homeScore,
+        awayScore: awayScore,
+        kickoff: kickoff,
+      ));
+    }
+  }
+  return out;
+}
+
+Future<List<_MatchItem>> _fetchMatchesToday(DateTime today) async {
+  // يوم ESPN بيتحسب بتوقيت شرق أمريكا تقريبًا، فبنجيب اليومين اللي
+  // بيغطوا بداية ونهاية اليوم المحلي وبنفلتر محليًا بعد كده.
+  final startUtc = DateTime(today.year, today.month, today.day).toUtc();
+  final endUtc = startUtc.add(const Duration(days: 1));
+  String espnDate(DateTime utc) {
+    final et = utc.subtract(const Duration(hours: 5));
+    return '${et.year.toString().padLeft(4, '0')}'
+        '${et.month.toString().padLeft(2, '0')}'
+        '${et.day.toString().padLeft(2, '0')}';
+  }
+
+  final dates = <String>{
+    espnDate(startUtc),
+    espnDate(endUtc.subtract(const Duration(seconds: 1))),
+  }.toList();
+
+  final results = await Future.wait<List<_MatchItem>>(
+    _kMatchLeagues.map((league) async {
+      try {
+        return await _fetchEspnLeague(league[0], league[1], dates, today);
+      } catch (_) {
+        return const <_MatchItem>[];
+      }
+    }),
+  );
+  final seen = <String>{};
+  final matches = <_MatchItem>[];
+  for (final list in results) {
+    for (final m in list) {
+      final key =
+          '${m.league}|${m.home}|${m.away}|${m.kickoff.toIso8601String()}';
+      if (seen.add(key)) matches.add(m);
+    }
+  }
+  if (matches.isNotEmpty) return matches;
+  // ESPN ما ردش أو مفيش مباريات في الدوريات دي: جرّب الاحتياطي.
+  // لو الاحتياطي كمان فشل، الخطأ هيطلع لفوق ويتعرض بوضوح.
+  final fallback = await _fetchSportsDbFallback(today);
+  final seenFb = <String>{};
+  return fallback.where((m) {
+    final key =
+        '${m.league}|${m.home}|${m.away}|${m.kickoff.toIso8601String()}';
+    return seenFb.add(key);
+  }).toList();
+}
+
+class MatchesTodayPage extends StatefulWidget {
+  const MatchesTodayPage({super.key});
+  @override
+  State<MatchesTodayPage> createState() => _MatchesTodayPageState();
+}
+
+class _MatchesTodayPageState extends State<MatchesTodayPage> {
+  List<_MatchItem> _matches = const <_MatchItem>[];
+  bool _loading = true;
+  bool _refreshing = false;
+  String? _error;
+  DateTime? _updatedAt;
+  String _filter = 'all'; // all | live | upcoming | finished
+  Timer? _timer;
+
+  DateTime get _today {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    // لو الشاشة فضلت مفتوحة: تحديث كل ٥ دقايق لو البيانات قدمت،
+    // ويوم جديد يعني قائمة جديدة لوحدها.
+    _timer = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (!mounted || _refreshing) return;
+      final stale = _updatedAt == null ||
+          DateTime.now().difference(_updatedAt!) >
+              const Duration(minutes: 20);
+      final newDay = _updatedAt != null &&
+          _matchDateKey(_updatedAt!) != _matchDateKey(DateTime.now());
+      if (stale || newDay) _load(manual: true, silent: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load({bool manual = false, bool silent = false}) async {
+    if (_refreshing) return;
+    final today = _today;
+    final todayKey = _matchDateKey(today);
+    // الكاش مربوط بتاريخ اليوم: أول فتح في يوم جديد بيجيب قائمة جديدة.
+    if (!manual) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.getString('matches_cache_date') == todayKey) {
+          final raw = prefs.getString('matches_cache_json') ?? '';
+          final atMs = prefs.getInt('matches_cache_at') ?? 0;
+          if (raw.isNotEmpty && atMs > 0) {
+            final decoded = jsonDecode(raw);
+            if (decoded is List) {
+              final cached = decoded
+                  .map(_MatchItem.fromJson)
+                  .whereType<_MatchItem>()
+                  .toList();
+              final at = DateTime.fromMillisecondsSinceEpoch(atMs);
+              if (mounted) {
+                setState(() {
+                  _matches = cached;
+                  _updatedAt = at;
+                  _loading = false;
+                });
+              }
+              if (DateTime.now().difference(at) <
+                  const Duration(minutes: 20)) {
+                return;
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // كاش بايظ ما يوقفش الشاشة، هنجيب من النت.
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _refreshing = true;
+        if (_matches.isEmpty && !silent) _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final matches = await _fetchMatchesToday(today);
+      matches.sort((a, b) {
+        final byTime = a.kickoff.compareTo(b.kickoff);
+        if (byTime != 0) return byTime;
+        return a.league.compareTo(b.league);
+      });
+      final now = DateTime.now();
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('matches_cache_date', todayKey);
+        await prefs.setInt('matches_cache_at', now.millisecondsSinceEpoch);
+        await prefs.setString('matches_cache_json',
+            jsonEncode(matches.map((m) => m.toJson()).toList()));
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _matches = matches;
+        _updatedAt = now;
+        _loading = false;
+        _refreshing = false;
+        _error = null;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _refreshing = false;
+        _error = _matches.isEmpty
+            ? 'ما قدرناش نجيب مباريات اليوم دلوقتي ⚠️\nاتأكد إن النت شغال وجرّب تحديث تاني.'
+            : 'التحديث فشل ⚠️ دي آخر قائمة محفوظة، جرّب تحديث تاني.';
+      });
+    }
+  }
+
+  String _timeText(DateTime d) {
+    final hour12 = ((d.hour + 11) % 12) + 1;
+    final minute = d.minute.toString().padLeft(2, '0');
+    return '$hour12:$minute ${d.hour < 12 ? 'ص' : 'م'}';
+  }
+
+  String _dateText(DateTime d) {
+    const days = <String>[
+      'الاثنين',
+      'الثلاثاء',
+      'الأربعاء',
+      'الخميس',
+      'الجمعة',
+      'السبت',
+      'الأحد',
+    ];
+    const months = <String>[
+      'يناير',
+      'فبراير',
+      'مارس',
+      'أبريل',
+      'مايو',
+      'يونيو',
+      'يوليو',
+      'أغسطس',
+      'سبتمبر',
+      'أكتوبر',
+      'نوفمبر',
+      'ديسمبر',
+    ];
+    return '${days[d.weekday - 1]} ${d.day} ${months[d.month - 1]} ${d.year}';
+  }
+
+  List<_MatchItem> get _visible {
+    switch (_filter) {
+      case 'live':
+        return _matches.where((m) => m.state == 'in').toList();
+      case 'upcoming':
+        return _matches.where((m) => m.state == 'pre').toList();
+      case 'finished':
+        return _matches.where((m) => m.state == 'post').toList();
+      default:
+        return _matches;
+    }
+  }
+
+  Widget _teamLogo(String url) {
+    if (url.isEmpty) {
+      return const Icon(Icons.shield_outlined, size: 30, color: kGold);
+    }
+    return Image.network(
+      url,
+      width: 34,
+      height: 34,
+      cacheWidth: 102,
+      fit: BoxFit.contain,
+      errorBuilder: (_, __, ___) =>
+          const Icon(Icons.shield_outlined, size: 30, color: kGold),
+    );
+  }
+
+  Widget _matchCard(_MatchItem m) {
+    final showScore = m.state != 'pre' &&
+        m.homeScore.isNotEmpty &&
+        m.awayScore.isNotEmpty;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: kLuxSurface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+            color: m.state == 'in' ? Colors.redAccent : kLuxBorder),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  children: [
+                    _teamLogo(m.homeLogo),
+                    const SizedBox(height: 6),
+                    Text(m.home,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w800, fontSize: 14)),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Column(
+                  children: [
+                    Text(
+                      showScore
+                          ? '${m.homeScore} - ${m.awayScore}'
+                          : _timeText(m.kickoff),
+                      style: TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: showScore ? 22 : 18,
+                        color: m.state == 'in' ? Colors.redAccent : kGoldLight,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(m.statusText,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 12)),
+                    if (showScore)
+                      Text(_timeText(m.kickoff),
+                          style: const TextStyle(
+                              color: Colors.white54, fontSize: 11)),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  children: [
+                    _teamLogo(m.awayLogo),
+                    const SizedBox(height: 6),
+                    Text(m.away,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w800, fontSize: 14)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (m.venue.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text('🏟️ ${m.venue}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(color: Colors.white54, fontSize: 12)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _visible;
+    // تجميع حسب الدوري مع الحفاظ على ترتيب الدوريات المعروفة.
+    final leagueOrder = _kMatchLeagues.map((l) => l[1]).toList();
+    final groups = <String, List<_MatchItem>>{};
+    for (final m in visible) {
+      groups.putIfAbsent(m.league, () => <_MatchItem>[]).add(m);
+    }
+    final groupNames = groups.keys.toList()
+      ..sort((a, b) {
+        final ia = leagueOrder.indexOf(a);
+        final ib = leagueOrder.indexOf(b);
+        if (ia >= 0 && ib >= 0) return ia.compareTo(ib);
+        if (ia >= 0) return -1;
+        if (ib >= 0) return 1;
+        return a.compareTo(b);
+      });
+
+    Widget body;
+    if (_loading && _matches.isEmpty) {
+      body = const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: kGold),
+            SizedBox(height: 16),
+            Text('بيجيب مباريات اليوم ⚽…',
+                style: TextStyle(color: Colors.white70, fontSize: 16)),
+          ],
+        ),
+      );
+    } else if (_error != null && _matches.isEmpty) {
+      body = Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.cloud_off, size: 56, color: kGold),
+              const SizedBox(height: 14),
+              Text(_error!,
+                  textAlign: TextAlign.center,
+                  style:
+                      const TextStyle(color: Colors.white70, fontSize: 16)),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                    backgroundColor: kGold, foregroundColor: Colors.black),
+                onPressed: _refreshing ? null : () => _load(manual: true),
+                icon: const Icon(Icons.refresh),
+                label: const Text('حاول تاني 🔄'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      body = RefreshIndicator(
+        color: kGold,
+        onRefresh: () => _load(manual: true),
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(
+              16, 14, 16, 28 + MediaQuery.of(context).viewPadding.bottom),
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.sports_soccer, color: kGold, size: 26),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('مباريات اليوم ⚽ ${_dateText(_today)}',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 18,
+                              color: kGoldLight)),
+                      Text(
+                        _refreshing
+                            ? 'بيحدّث القائمة…'
+                            : 'المواعيد بالتوقيت المحلي • ${_matches.length} مباراة'
+                                '${_updatedAt == null ? '' : ' • آخر تحديث ${_timeText(_updatedAt!)}'}',
+                        style: const TextStyle(
+                            color: Colors.white60, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'تحديث مباريات اليوم',
+                  onPressed:
+                      _refreshing ? null : () => _load(manual: true),
+                  icon: _refreshing
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.4),
+                        )
+                      : const Icon(Icons.refresh, color: kGold),
+                ),
+              ],
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF3A1414),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.redAccent),
+                ),
+                child: Text(_error!,
+                    style: const TextStyle(color: Colors.white)),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final entry in const <List<String>>[
+                  <String>['all', 'الكل'],
+                  <String>['live', 'مباشر 🔴'],
+                  <String>['upcoming', 'القادمة 🕐'],
+                  <String>['finished', 'انتهت ✅'],
+                ])
+                  ChoiceChip(
+                    label: Text(entry[1]),
+                    selected: _filter == entry[0],
+                    selectedColor: kGold,
+                    labelStyle: TextStyle(
+                      color:
+                          _filter == entry[0] ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    side: const BorderSide(color: kLuxBorder),
+                    backgroundColor: kLuxSurface,
+                    onSelected: (_) => setState(() => _filter = entry[0]),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            if (visible.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 36),
+                child: Text(
+                  'مفيش مباريات في الاختيار ده النهاردة ⚽\nجرّب «الكل» أو حدّث القائمة.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white70, fontSize: 16),
+                ),
+              )
+            else
+              for (final name in groupNames) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10, top: 6),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.emoji_events,
+                          size: 19, color: kGold),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(name,
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w900,
+                                fontSize: 17,
+                                color: kGoldLight)),
+                      ),
+                      Text('${groups[name]!.length}',
+                          style: const TextStyle(color: Colors.white54)),
+                    ],
+                  ),
+                ),
+                for (final m in groups[name]!) _matchCard(m),
+              ],
+            const SizedBox(height: 8),
+            const Text(
+              'القائمة بتتحدث لوحدها كل يوم، وتقدر تحدّثها يدويًا من زرار التحديث أو بسحب الشاشة لتحت.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white38, fontSize: 12),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: kLuxBg,
+      appBar: AppBar(
+        backgroundColor: kLuxBg,
+        title: const Text('مباريات اليوم ⚽'),
+        actions: [
+          IconButton(
+            tooltip: 'تحديث',
+            onPressed: _refreshing ? null : () => _load(manual: true),
+            icon: const Icon(Icons.refresh, color: kGold),
+          ),
+        ],
+      ),
+      body: _WatermarkBackground(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1100),
+            child: body,
+          ),
+        ),
+      ),
     );
   }
 }
