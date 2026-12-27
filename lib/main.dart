@@ -280,28 +280,46 @@ int stallSeconds() {
 
 
 // ---------- مؤشر إشارة القنوات 📶 ----------
-// زي شرطات شبكة الهاتف: أخضر سريعة، أصفر بطيئة، أحمر مش شغالة،
-// رمادي لسه ما اتفحصتش. الفحص خفيف: HEAD الأول، ولو السيرفر رفضه
-// طلب صغير بأول بايتات ويتقفل فورًا، وبعدد متوازي محدود، وللظاهر
-// على الشاشة بس، فمش بيحجز خطوط بث عند مقدم الاشتراك.
+// زي شرطات شبكة الهاتف، بتصنيف صادق: أخضر كامل للسريعة فعلًا بس،
+// أصفر للمتوسطة، أحمر للبطيئة أو المش شغالة، رمادي لسه ما اتفحصتش.
+// الفحص خفيف: HEAD الأول، ولو السيرفر رفضه طلب صغير بأول بايتات
+// ويتقفل فورًا، وبعدد متوازي محدود، وللظاهر على الشاشة بس، فمش
+// بيحجز خطوط بث عند مقدم الاشتراك. مهم: اللون بيتحسب من الزمن الكلي
+// المكتوب جنب الشرطات نفسه، مش من آخر محاولة لوحدها — قبل كده قناة
+// مكتوب 5117ms كانت بتظهر خضرا كاملة لأن المحاولة التانية لوحدها
+// كانت سريعة بعد ما الأولى علّقت.
 const int kSignalUnknown = 0;
 const int kSignalFast = 1;
-const int kSignalSlow = 2;
-const int kSignalDead = 3;
+const int kSignalMedium = 2;
+const int kSignalSlow = 3;
+const int kSignalDead = 4;
 
-/// تصنيف نتيجة الفحص من كود الرد وزمن الاستجابة (منطق نقي للاختبار).
+/// تصنيف نتيجة الفحص من كود الرد وزمن الاستجابة الكلي (منطق نقي).
+/// الأخضر الكامل لحد 800ms بس، الأصفر لحد 2.5 ثانية، وبعدها أحمر.
 int signalStatusFor({required int statusCode, required int ms}) {
   final ok = (statusCode >= 200 && statusCode < 400) || statusCode == 416;
   if (!ok) return kSignalDead;
-  return ms <= 1500 ? kSignalFast : kSignalSlow;
+  if (ms <= 800) return kSignalFast;
+  if (ms <= 2500) return kSignalMedium;
+  return kSignalSlow;
+}
+
+/// تصنيف التشغيل الفعلي من زمن أول صورة. التشغيل أتقل من فحص
+/// الاستجابة (اتصال + تحميل أول مقطع + فك تشفير)، فحدوده أوسع،
+/// بس برضه صادقة: بداية فوق 6 ثواني إشارتها حمرا.
+int signalStatusForPlayback(int ms) {
+  if (ms <= 2500) return kSignalFast;
+  if (ms <= 6000) return kSignalMedium;
+  return kSignalSlow;
 }
 
 /// ترتيب الحالة للفرز: الأسرع الأول والمش شغالة آخر حاجة.
 int signalRank(int status) => switch (status) {
       kSignalFast => 0,
-      kSignalSlow => 1,
-      kSignalUnknown => 2,
-      _ => 3,
+      kSignalMedium => 1,
+      kSignalSlow => 2,
+      kSignalUnknown => 3,
+      _ => 4,
     };
 
 class ChannelSignal {
@@ -394,21 +412,23 @@ class SignalChecker {
 
   Future<void> _probe(String url, Map<String, String> headers) async {
     final sw = Stopwatch()..start();
-    var status = kSignalDead;
     // HEAD الأول: ما بيفتحش بث ولا يحجز خط عند مقدم الاشتراك.
-    status = await _probeOnce(url, headers, head: true);
-    if (status == kSignalDead) {
+    var ok = await _probeOnce(url, headers, head: true);
+    if (!ok) {
       // سيرفرات كتير بترفض HEAD والبث شغال، فطلب صغير بأول
       // بايتات ويتقفل فورًا أول ما يوصل رد.
-      status = await _probeOnce(url, headers, head: false);
+      ok = await _probeOnce(url, headers, head: false);
     }
     sw.stop();
+    // اللون من الزمن الكلي اللي هيتكتب جنب الشرطات، عشان ما يحصلش
+    // تاني إن قناة مكتوب عليها 5117ms وإشارتها خضرا كاملة.
+    final status =
+        signalStatusFor(statusCode: ok ? 200 : 0, ms: sw.elapsedMilliseconds);
     _cache[url] = ChannelSignal(status, sw.elapsedMilliseconds, DateTime.now());
   }
 
-  Future<int> _probeOnce(String url, Map<String, String> headers,
+  Future<bool> _probeOnce(String url, Map<String, String> headers,
       {required bool head}) async {
-    final sw = Stopwatch()..start();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 4);
     try {
@@ -436,10 +456,9 @@ class SignalChecker {
       } else {
         unawaited(resp.drain<void>().catchError((_) {}));
       }
-      sw.stop();
-      return signalStatusFor(statusCode: code, ms: sw.elapsedMilliseconds);
+      return (code >= 200 && code < 400) || code == 416;
     } catch (_) {
-      return kSignalDead;
+      return false;
     } finally {
       client.close(force: true);
     }
@@ -498,9 +517,14 @@ class _SignalBarsState extends State<SignalBars> {
               4,
               'سريعة • ${info!.ms}ms'
             ),
-          kSignalSlow => (
+          kSignalMedium => (
               const Color(0xFFF59E0B),
               2,
+              'متوسطة • ${(info!.ms / 1000).toStringAsFixed(1)}ث'
+            ),
+          kSignalSlow => (
+              const Color(0xFFEF4444),
+              1,
               'بطيئة • ${(info!.ms / 1000).toStringAsFixed(1)}ث'
             ),
           kSignalDead => (const Color(0xFFEF4444), 1, 'مش شغالة'),
@@ -3663,11 +3687,8 @@ class _PlayerPageState extends State<PlayerPage>
       if (!mounted || session != _session) return;
       if (ok) {
         _startWatch.stop();
-        SignalChecker.instance.mark(
-            url,
-            _startWatch.elapsedMilliseconds <= 4000
-                ? kSignalFast
-                : kSignalSlow,
+        SignalChecker.instance.mark(url,
+            signalStatusForPlayback(_startWatch.elapsedMilliseconds),
             _startWatch.elapsedMilliseconds);
         _pipRetryTimer?.cancel();
         setState(() {
@@ -3687,6 +3708,10 @@ class _PlayerPageState extends State<PlayerPage>
         await _tryPlay(_variants.last.url, session,
             seekTo: seekTo, firstAttempt: false)) {
       if (!mounted || session != _session) return;
+      _startWatch.stop();
+      SignalChecker.instance.mark(url,
+          signalStatusForPlayback(_startWatch.elapsedMilliseconds),
+          _startWatch.elapsedMilliseconds);
       _pipRetryTimer?.cancel();
       setState(() {
         _loading = false;
@@ -10539,7 +10564,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         'ما تطفيش طول ما القناة أو الفيلم شغال',
                         _set.keepScreenOn, (v) => _set.keepScreenOn = v),
                     _switchRow('مؤشر إشارة القنوات 📶',
-                        'شرطات زي شبكة الهاتف على كل قناة: أخضر سريعة، أصفر بطيئة، أحمر مش شغالة، مع زمن الاستجابة. فحص خفيف للظاهر بس.',
+                        'شرطات زي شبكة الهاتف على كل قناة: أخضر كامل للسريعة فعلًا، أصفر متوسطة، أحمر بطيئة أو مش شغالة، مع زمن الاستجابة. فحص خفيف للظاهر بس.',
                         _set.signalCheck, (v) {
                       _set.signalCheck = v;
                       if (!v) SignalChecker.instance.clear();
