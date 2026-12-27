@@ -1763,6 +1763,24 @@ const String _sQuran =
     'https://live.kwikmotion.com/sbaquranlive/quranpublish/quran.smil/playlist.m3u8';
 const String _sSunnah =
     'https://live.kwikmotion.com/sbasunnahlive/sunnahpublish/sunnah.smil/playlist.m3u8';
+// قنوات عربية إضافية ببث رسمي مجاني، اتحقق من روابطها في 2026-12-27.
+const String _sAjMubasher =
+    'https://live-hls-apps-ajm-fa.getaj.net/AJM/index.m3u8';
+const String _sFrance24 =
+    'https://live.france24.com/hls/live/2037222/F24_AR_HI_HLS/master_5000.m3u8';
+const String _sDwArabic =
+    'https://dwamdstream103.akamaized.net/hls/live/2015526/dwstream103/master.m3u8';
+const String _sTrtArabi = 'https://tv-trtarabi.medya.trt.com.tr/master.m3u8';
+const String _sAlAraby =
+    'https://live.kwikmotion.com/alaraby1live/alaraby_abr/playlist.m3u8';
+const String _sAlAraby2 =
+    'https://live.kwikmotion.com/alaraby2live/alaraby2.smil/playlist.m3u8';
+const String _sCgtnArabic =
+    'https://arabic-liveali.cgtn.com/hls/LSveq57bErWLinBnxosqjisZ220802LSTefTAS9zc9mpU08y3np9TH220802cd/playlist.m3u8';
+const String _sArabiyaBusiness =
+    'https://live.alarabiya.net/alarabiapublish/aswaaq.smil/playlist.m3u8';
+const String _sEkhbariya =
+    'https://cdn-globecast.akamaized.net/live/eds/al_ekhbariya/hls_roku/index.m3u8';
 
 const List<Channel> kEmbeddedChannels = [
   // 1) مصرية عامة ومنوعات
@@ -1837,6 +1855,17 @@ const List<Channel> kEmbeddedChannels = [
   Channel('العربية الحدث', kCatNews, '11747 رأسي V', _sHadath),
   Channel('سكاي نيوز عربية', kCatNews, '11977 رأسي V', _sSky),
   Channel('الجزيرة', kCatNews, '10971 رأسي V', _sJazeera),
+  Channel('الجزيرة مباشر', kCatNews, 'بث رسمي مجاني أونلاين', _sAjMubasher),
+  Channel('فرانس 24 عربية', kCatNews, 'بث رسمي مجاني أونلاين', _sFrance24),
+  Channel('DW عربية', kCatNews, 'بث رسمي مجاني أونلاين', _sDwArabic),
+  Channel('TRT عربي', kCatNews, 'بث رسمي مجاني أونلاين', _sTrtArabi),
+  Channel('العربي', kCatNews, 'بث رسمي مجاني أونلاين', _sAlAraby),
+  Channel('العربي 2', kCatNews, 'بث رسمي مجاني أونلاين', _sAlAraby2),
+  Channel('CGTN العربية', kCatNews, 'بث رسمي مجاني أونلاين', _sCgtnArabic),
+  Channel('العربية Business', kCatNews, 'بث رسمي مجاني أونلاين',
+      _sArabiyaBusiness),
+  Channel('الإخبارية السعودية', kCatNews, 'بث رسمي مجاني أونلاين',
+      _sEkhbariya),
   Channel('ناشيونال جيوغرافيك أبوظبي', kCatNews, '11411 أفقي H'),
   // 7) أطفال
   Channel('Cartoon Network بالعربية', kCatKids, '11277 رأسي V'),
