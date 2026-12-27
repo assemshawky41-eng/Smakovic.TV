@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.5.1+15';
+const String kAppVersion = '1.5.2+16';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -51,7 +51,9 @@ class AppSettings {
   bool keepScreenOn = true;
   bool autoReconnect = true;
   int reconnectAttempts = 5;
-  String streamFormat = 'auto'; // auto | ts | m3u8
+  String streamFormat = 'auto'; // auto | mp4 | m3u8 | ts
+  String bufferMode = 'auto'; // small | auto | large (مهلة البدء والبفر)
+  bool autoFullscreen = false;
   String defaultQuality = 'auto'; // auto | highest | lowest
   bool autoUpdateChannels = true;
   double fontScale = 1.0;
@@ -61,6 +63,7 @@ class AppSettings {
   bool tvMode = false;
   bool resumeLastChannel = false;
   bool fastZap = true;
+  String legacyMode = 'auto'; // auto | on | off (أجهزة قديمة/ضعيفة)
 
   Future<void> load() async {
     try {
@@ -75,6 +78,8 @@ class AppSettings {
       reconnectAttempts =
           (prefs.getInt('set_reconnect_attempts') ?? 5).clamp(0, 10);
       streamFormat = prefs.getString('set_stream_format') ?? 'auto';
+      bufferMode = prefs.getString('set_buffer_mode') ?? 'auto';
+      autoFullscreen = prefs.getBool('set_auto_fullscreen') ?? false;
       defaultQuality = prefs.getString('set_default_quality') ?? 'auto';
       autoUpdateChannels = prefs.getBool('set_auto_update') ?? true;
       fontScale = (prefs.getDouble('set_font_scale') ?? 1.0).clamp(0.85, 1.3);
@@ -84,6 +89,7 @@ class AppSettings {
       tvMode = prefs.getBool('set_tv_mode') ?? false;
       resumeLastChannel = prefs.getBool('set_resume_last') ?? false;
       fastZap = prefs.getBool('set_fast_zap') ?? true;
+      legacyMode = prefs.getString('set_legacy_mode') ?? 'auto';
     } catch (_) {}
   }
 
@@ -98,6 +104,8 @@ class AppSettings {
       await prefs.setBool('set_auto_reconnect', autoReconnect);
       await prefs.setInt('set_reconnect_attempts', reconnectAttempts);
       await prefs.setString('set_stream_format', streamFormat);
+      await prefs.setString('set_buffer_mode', bufferMode);
+      await prefs.setBool('set_auto_fullscreen', autoFullscreen);
       await prefs.setString('set_default_quality', defaultQuality);
       await prefs.setBool('set_auto_update', autoUpdateChannels);
       await prefs.setDouble('set_font_scale', fontScale);
@@ -107,6 +115,7 @@ class AppSettings {
       await prefs.setBool('set_tv_mode', tvMode);
       await prefs.setBool('set_resume_last', resumeLastChannel);
       await prefs.setBool('set_fast_zap', fastZap);
+      await prefs.setString('set_legacy_mode', legacyMode);
     } catch (_) {}
   }
 
@@ -118,6 +127,8 @@ class AppSettings {
     autoReconnect = true;
     reconnectAttempts = 5;
     streamFormat = 'auto';
+    bufferMode = 'auto';
+    autoFullscreen = false;
     defaultQuality = 'auto';
     autoUpdateChannels = true;
     fontScale = 1.0;
@@ -127,8 +138,116 @@ class AppSettings {
     tvMode = false;
     resumeLastChannel = false;
     fastZap = true;
+    legacyMode = 'auto';
     await save();
   }
+}
+
+
+/// بيانات الجهاز الحقيقية من أندرويد (من غير مكتبات): إصدار النظام،
+/// الرام، وهل الجهاز بيدعم كودكات H.264/HEVC/AAC. بتتقرا مرة عند
+/// الفتح من MainActivity، ولو مش متاحة (ويندوز مثلًا) بتفضل فاضية.
+class DeviceProfile {
+  static DeviceProfile current = const DeviceProfile();
+  final int sdkInt; // 0 = غير معروف
+  final String release;
+  final String model;
+  final int totalMemMb;
+  final bool lowRam;
+  final int cores;
+  final bool h264;
+  final bool hevc;
+  final bool aac;
+  const DeviceProfile({
+    this.sdkInt = 0,
+    this.release = '',
+    this.model = '',
+    this.totalMemMb = 0,
+    this.lowRam = false,
+    this.cores = 0,
+    this.h264 = true,
+    this.hevc = false,
+    this.aac = true,
+  });
+
+  /// جهاز قديم/ضعيف تلقائيًا: أندرويد 8.1 أو أقل، أو رام قليلة.
+  bool get looksLegacy =>
+      (sdkInt > 0 && sdkInt <= 27) ||
+      lowRam ||
+      (totalMemMb > 0 && totalMemMb <= 2560);
+
+  static Future<void> load() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      final raw = await _kOpenFileChannel
+          .invokeMapMethod<String, dynamic>('getDeviceInfo')
+          .timeout(const Duration(milliseconds: 1200));
+      if (raw == null) return;
+      int asInt(Object? v) => v is num ? v.toInt() : 0;
+      current = DeviceProfile(
+        sdkInt: asInt(raw['sdkInt']),
+        release: (raw['release'] ?? '').toString(),
+        model: (raw['model'] ?? '').toString(),
+        totalMemMb: asInt(raw['totalMemMb']),
+        lowRam: raw['lowRam'] == true,
+        cores: asInt(raw['cores']),
+        h264: raw['h264'] != false,
+        hevc: raw['hevc'] == true,
+        aac: raw['aac'] != false,
+      );
+    } catch (_) {
+      // من غير بيانات جهاز البرنامج بيشتغل بالإعدادات العادية.
+    }
+  }
+}
+
+/// وضع الأجهزة القديمة الشغال فعلًا بعد اختيار المستخدم (تلقائي/شغال/مقفول).
+bool get legacyDeviceActive {
+  final mode = AppSettings.instance.legacyMode;
+  if (mode == 'on') return true;
+  if (mode == 'off') return false;
+  return DeviceProfile.current.looksLegacy;
+}
+
+/// كاش الصور: على الجهاز الضعيف أصغر بكتير عشان الذاكرة ما تتمليش.
+void applyLegacyImageCache({bool clear = false}) {
+  final cache = PaintingBinding.instance.imageCache;
+  if (legacyDeviceActive) {
+    cache.maximumSize = 110;
+    cache.maximumSizeBytes = 14 << 20;
+  } else {
+    cache.maximumSize = 320;
+    cache.maximumSizeBytes = 48 << 20;
+  }
+  if (clear) {
+    cache.clear();
+    cache.clearLiveImages();
+  }
+}
+
+/// عرض فك ترميز الصور: أصغر على الأجهزة الضعيفة (ذاكرة ومعالج أقل).
+int legacyCacheWidth(int normal) =>
+    legacyDeviceActive ? (normal * 2 ~/ 3).clamp(48, normal) : normal;
+
+/// مهلة بدء التشغيل حسب إعداد البفر: مشغل أندرويد الأساسي ما بيفتحش
+/// حجم البفر نفسه، فالتحكم الحقيقي عندنا هو صبر البدء والتعليق قبل
+/// إعادة المحاولة — صغير = فشل سريع وتبديل أسرع، كبير = صبر أطول
+/// على النت الضعيف والأجهزة القديمة وملفات MP4 التدريجية.
+int startTimeoutSeconds({required bool live, required bool first}) {
+  final mode = AppSettings.instance.bufferMode;
+  if (!first) return mode == 'large' ? 20 : 14;
+  if (mode == 'small') return live ? 7 : 20;
+  if (mode == 'large') return live ? 20 : 60;
+  if (live) return legacyDeviceActive ? 14 : 10;
+  return legacyDeviceActive ? 45 : 30;
+}
+
+/// ثواني التعليق (Buffering) قبل إعادة الاتصال التلقائية.
+int stallSeconds() {
+  final mode = AppSettings.instance.bufferMode;
+  if (mode == 'small') return 8;
+  if (mode == 'large') return 25;
+  return legacyDeviceActive ? 18 : 12;
 }
 
 /// عدد أعمدة الشبكة بعد إعداد حجم الكروت.
@@ -214,10 +333,13 @@ class _WatermarkBackground extends StatelessWidget {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // كاش صور محدود: لوجوهات وبوسترات صغيرة تتكرر من غير ما تاكل الذاكرة.
-  PaintingBinding.instance.imageCache.maximumSize = 320;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
   await AppSettings.instance.load();
+  // بيانات الجهاز (أندرويد قديم؟ رام قليلة؟ كودكات؟) عشان وضع
+  // الأجهزة الضعيفة يتفعّل لوحده من أول فتح.
+  await DeviceProfile.load();
+  // كاش صور محدود: لوجوهات وبوسترات صغيرة تتكرر من غير ما تاكل
+  // الذاكرة، وأصغر بكتير على الأجهزة القديمة/الضعيفة.
+  applyLegacyImageCache();
   // ويندوز: video_player الرسمي مالوش تنفيذ ويندوز، فبنفعّل محرك fvp
   // (FFmpeg) على ويندوز بس عشان HLS/TS/MKV يشتغلوا. أندرويد يفضل
   // على المشغل الرسمي زي ما هو من غير أي تغيير.
@@ -2268,7 +2390,7 @@ class _HomePageState extends State<HomePage> {
                                           width: 38,
                                           height: 38,
                                           fit: BoxFit.contain,
-                                          cacheWidth: 96,
+                                          cacheWidth: legacyCacheWidth(96),
                                           filterQuality: FilterQuality.low,
                                           errorBuilder: (_, __, ___) => Icon(
                                             ch.playable
@@ -2376,6 +2498,7 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _toastTimer;
   String? _toast;
   String? _error;
+  String? _lastPlayError; // وصف خطأ المشغل الخام لتصنيف الكودك
   bool _showControls = true;
   Timer? _hideTimer;
   List<HlsVariant> _variants = <HlsVariant>[];
@@ -2409,11 +2532,21 @@ class _PlayerPageState extends State<PlayerPage>
     // الشاشة تفضل شغالة طول ما المشغل مفتوح (قناة/فيلم/مسلسل/ميديا)،
     // وبتتفك في dispose لما يخرج من المشغل.
     _keepScreenOn();
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-      DeviceOrientation.portraitUp,
-    ]);
+    // ملء الشاشة التلقائي من الإعدادات: يفتح المشغل مغمور وعرضي.
+    _fullscreen = AppSettings.instance.autoFullscreen;
+    if (_fullscreen) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
+    SystemChrome.setPreferredOrientations(_fullscreen
+        ? const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]
+        : const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+            DeviceOrientation.portraitUp,
+          ]);
     _qualityLabel = switch (AppSettings.instance.defaultQuality) {
       'highest' => 'أعلى جودة دايمًا',
       'lowest' => 'أقل جودة (نت ضعيف)',
@@ -2421,7 +2554,10 @@ class _PlayerPageState extends State<PlayerPage>
     };
     _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _watch());
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && (_panelOpen || _showControls)) setState(() {});
+      if (mounted &&
+          (_panelOpen || (_showControls && !legacyDeviceActive))) {
+        setState(() {});
+      }
     });
     _start(_p.url);
     _loadVariants();
@@ -2456,9 +2592,102 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// روابط بديلة للبث المباشر: لو الرابط .ts نجرب .m3u8 والعكس،
   /// لأن سيرفرات كتير بتشتغل بصيغة وبتفشل بالتانية على نفس القناة.
+  /// بدائل أخف لملف/فيلم MP4 وغيره: نسخة MP4 بدل MKV/AVI/MOV،
+  /// ولو الرابط فيه علامات جودة/كودك تقيل (1080/2160/HEVC/H265/AV1)
+  /// نجرب نسخة أخف (720/480 وH.264) لو السيرفر بيقدمها بنفس الاسم.
+  /// بتتجرب بس لو الأصل فشل، فمفيش أي تأثير لو شغال.
+  List<String> _lighterAlternatives(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme) return const <String>[];
+    final out = <String>[];
+    void add(String candidate) {
+      if (candidate != url && !out.contains(candidate)) out.add(candidate);
+    }
+
+    final path = uri.path;
+    final lower = path.toLowerCase();
+    // حاوية تقيلة/غير مضمونة على القديم -> نفس الاسم MP4 (H.264/AAC غالبًا).
+    for (final ext in const ['.mkv', '.avi', '.mov', '.wmv', '.webm']) {
+      if (lower.endsWith(ext)) {
+        add(uri
+            .replace(path: '${path.substring(0, path.length - ext.length)}.mp4')
+            .toString());
+      }
+    }
+    String lighten(String text, {required bool codec, required bool res}) {
+      var t = text;
+      if (codec) {
+        t = t.replaceAll(
+            RegExp(r'hevc|h265|x265|av1', caseSensitive: false), 'h264');
+        t = t.replaceAll(RegExp(r'10bit|10-bit', caseSensitive: false), '8bit');
+      }
+      if (res) {
+        // الترتيب مهم: 720 تنزل 480 الأول عشان 1080 ما تنزلش درجتين.
+        t = t.replaceAll(RegExp(r'720p', caseSensitive: false), '480p');
+        t = t.replaceAll(RegExp(r'1080p?', caseSensitive: false), '720p');
+        t = t.replaceAll(RegExp(r'1440p?', caseSensitive: false), '720p');
+        t = t.replaceAll(
+            RegExp(r'2160p?|4k|uhd', caseSensitive: false), '720p');
+      }
+      return t;
+    }
+
+    final hasCodec = RegExp(r'hevc|h265|x265|av1|10-?bit', caseSensitive: false)
+        .hasMatch('$path?${uri.query}');
+    final hasRes = RegExp(r'2160|1440|1080|720p|4k|uhd', caseSensitive: false)
+        .hasMatch('$path?${uri.query}');
+    if (hasCodec || hasRes) {
+      for (final combo in const [
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        if ((combo.$1 && !hasCodec) || (combo.$2 && !hasRes)) continue;
+        add(uri
+            .replace(
+              path: lighten(path, codec: combo.$1, res: combo.$2),
+              query: uri.query.isEmpty
+                  ? null
+                  : lighten(uri.query, codec: combo.$1, res: combo.$2),
+            )
+            .toString());
+      }
+    }
+    return out;
+  }
+
   List<String> _candidateUrls(String url, {bool allowAlternate = true}) {
     final out = <String>[url];
-    if (!allowAlternate || !_p.isLive || _p.isFile) return out;
+    if (!allowAlternate || _p.isFile) return out;
+    if (!_p.isLive) {
+      // فيلم/ملف: الصيغة المفضلة من الإعدادات الأول لو ليها نسخة
+      // بنفس الاسم (MP4 أنسب للأجهزة القديمة)، وبعدها الأصل وبدائل
+      // أخف لو فشل (كودك/جودة).
+      final pref = AppSettings.instance.streamFormat;
+      final uri = Uri.tryParse(url);
+      if (uri != null && pref != 'auto') {
+        final path = uri.path;
+        final dot = path.lastIndexOf('.');
+        if (dot > path.lastIndexOf('/')) {
+          final ext = path.substring(dot + 1).toLowerCase();
+          if (ext != pref &&
+              const ['mp4', 'mkv', 'avi', 'mov', 'ts', 'm3u8', 'm4v']
+                  .contains(ext)) {
+            final preferred =
+                uri.replace(path: '${path.substring(0, dot)}.$pref').toString();
+            if (preferred != url) {
+              return <String>{
+                preferred,
+                url,
+                ..._lighterAlternatives(url),
+              }.toList();
+            }
+          }
+        }
+      }
+      out.addAll(_lighterAlternatives(url));
+      return out;
+    }
     final uri = Uri.tryParse(url);
     if (uri == null) return out;
     final path = uri.path;
@@ -2469,9 +2698,22 @@ class _PlayerPageState extends State<PlayerPage>
     } else if (lower.endsWith('.m3u8')) {
       altPath = '${path.substring(0, path.length - 5)}.ts';
     }
+    final pref = AppSettings.instance.streamFormat;
+    if (pref == 'mp4' && !lower.endsWith('.mp4')) {
+      // لايف بصيغة MP4 المفضلة: تتجرب الأول لو السيرفر بيقدمها،
+      // وبعدها الأصل والصيغة البديلة احتياطي.
+      final dot = path.lastIndexOf('.');
+      if (dot > path.lastIndexOf('/')) {
+        final mp4 = uri.replace(path: '${path.substring(0, dot)}.mp4').toString();
+        return <String>[
+          mp4,
+          url,
+          if (altPath != null) uri.replace(path: altPath).toString(),
+        ];
+      }
+    }
     if (altPath != null) {
       final alt = uri.replace(path: altPath).toString();
-      final pref = AppSettings.instance.streamFormat;
       final wantM3u8 = pref == 'm3u8';
       final wantTs = pref == 'ts';
       final urlIsM3u8 = lower.endsWith('.m3u8');
@@ -2484,52 +2726,62 @@ class _PlayerPageState extends State<PlayerPage>
     return out;
   }
 
-  Future<void> _loadVariants() async {
-    var url = _p.url;
-    if (!url.contains('.m3u8')) {
-      // لو الرابط .ts نجرب نسخته .m3u8 عشان مستويات الجودة.
-      final alt = _candidateUrls(url)
+  /// قراءة مستويات جودة HLS من الرابط (أو نسخته .m3u8 لو .ts).
+  Future<List<HlsVariant>> _fetchVariants(String url) async {
+    var target = url;
+    if (!target.contains('.m3u8')) {
+      final alt = _candidateUrls(target)
           .where((u) => u.toLowerCase().contains('.m3u8'))
           .toList();
-      if (alt.isEmpty) return;
-      url = alt.first;
+      if (alt.isEmpty) return const <HlsVariant>[];
+      target = alt.first;
     }
-    final session = _session;
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
     try {
-      final request = await client.getUrl(Uri.parse(url));
+      final request = await client.getUrl(Uri.parse(target));
       request.followRedirects = true;
       request.headers.set(HttpHeaders.userAgentHeader,
           _kStreamHeaders['User-Agent']!);
+      _p.headers.forEach((k, v) {
+        try {
+          request.headers.set(k, v);
+        } catch (_) {}
+      });
       final response =
           await request.close().timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) return;
+      if (response.statusCode != 200) return const <HlsVariant>[];
       final body = await response
           .transform(utf8.decoder)
           .join()
           .timeout(const Duration(seconds: 15));
-      final variants = parseHlsVariants(body, url);
-      if (mounted && session == _session && variants.length > 1) {
-        setState(() => _variants = variants);
-        // الجودة الافتراضية من الإعدادات تتطبق مرة واحدة لكل قناة.
-        final pref = AppSettings.instance.defaultQuality;
-        if (!_qualityAutoApplied && pref != 'auto') {
-          _qualityAutoApplied = true;
-          final picked =
-              pref == 'highest' ? variants.first : variants.last;
-          if (mounted && session == _session) {
-            setState(() => _qualityLabel = picked.label);
-            final pos = _controller?.value.position;
-            await _start(picked.url,
-                seekTo: _p.isLive ? null : pos, allowAlternate: false);
-          }
-        }
-      }
+      return parseHlsVariants(body, target);
     } catch (_) {
-      // الجودة التلقائية شغالة من غير قائمة مستويات.
+      return const <HlsVariant>[];
     } finally {
       client.close(force: true);
+    }
+  }
+
+  Future<void> _loadVariants() async {
+    final session = _session;
+    final variants = await _fetchVariants(_p.url);
+    if (!mounted || session != _session || variants.length <= 1) return;
+    setState(() => _variants = variants);
+    // الجودة الافتراضية تتطبق مرة واحدة لكل قناة. على جهاز قديم
+    // «تلقائي» معناها أقل جودة من الأول عشان ما يهنّجش، إلا لو
+    // المستخدم مختار أعلى جودة بنفسه.
+    var pref = AppSettings.instance.defaultQuality;
+    if (pref == 'auto' && legacyDeviceActive) pref = 'lowest';
+    if (!_qualityAutoApplied && pref != 'auto') {
+      _qualityAutoApplied = true;
+      final picked = pref == 'highest' ? variants.first : variants.last;
+      if (mounted && session == _session) {
+        setState(() => _qualityLabel = picked.label);
+        final pos = _controller?.value.position;
+        await _start(picked.url,
+            seekTo: _p.isLive ? null : pos, allowAlternate: false);
+      }
     }
   }
 
@@ -2551,11 +2803,30 @@ class _PlayerPageState extends State<PlayerPage>
         _error = null;
       });
     }
-    final candidates = _candidateUrls(url, allowAlternate: allowAlternate);
-    // جولة أولى بالترتيب، وجولة تانية بالعكس بعد وقفة قصيرة.
+    var candidates = _candidateUrls(url, allowAlternate: allowAlternate);
+    // جهاز قديم + بث HLS: نبدأ بأقل جودة على طول بدل ما نشغّل
+    // التقيلة الأول وبعدين نبدّل، إلا لو مختار أعلى جودة بنفسه.
+    if (allowAlternate &&
+        legacyDeviceActive &&
+        AppSettings.instance.defaultQuality != 'highest' &&
+        url.toLowerCase().contains('.m3u8')) {
+      final variants = await _fetchVariants(url);
+      if (!mounted || session != _session) return;
+      if (variants.length > 1) {
+        _variants = variants;
+        _qualityAutoApplied = true;
+        _qualityLabel = variants.last.label;
+        candidates = <String>[
+          variants.last.url,
+          ...candidates.where((u) => u != variants.last.url),
+        ];
+      }
+    }
+    // بث مباشر: جولة بالترتيب وجولة بالعكس. فيلم/ملف: الأصل وبعده
+    // البدائل الأخف مرة واحدة بس عشان ما نطوّلش على المستخدم.
     final attempts = <String>[
       ...candidates,
-      if (candidates.length > 1) ...candidates.reversed,
+      if (_p.isLive && candidates.length > 1) ...candidates.reversed,
     ];
     final maxAttempts = _p.isFile ? 1 : attempts.length;
     for (var i = 0; i < maxAttempts; i++) {
@@ -2565,7 +2836,8 @@ class _PlayerPageState extends State<PlayerPage>
             Duration(milliseconds: i == 1 ? 250 : 1200));
         if (!mounted || session != _session) return;
       }
-      final ok = await _tryPlay(attempts[i], session, seekTo: seekTo);
+      final ok = await _tryPlay(attempts[i], session,
+          seekTo: seekTo, firstAttempt: i == 0);
       if (!mounted || session != _session) return;
       if (ok) {
         setState(() {
@@ -2578,6 +2850,21 @@ class _PlayerPageState extends State<PlayerPage>
         return;
       }
     }
+    // آخر حل: لو البث فيه مستويات جودة ولسه ما جربناش أخف مستوى،
+    // نجربه قبل رسالة الخطأ (ينفع الأجهزة القديمة والنت الضعيف).
+    if (_variants.length > 1 &&
+        !attempts.contains(_variants.last.url) &&
+        await _tryPlay(_variants.last.url, session,
+            seekTo: seekTo, firstAttempt: false)) {
+      if (!mounted || session != _session) return;
+      setState(() {
+        _loading = false;
+        _reconnecting = false;
+        _qualityLabel = _variants.last.label;
+      });
+      _armHide();
+      return;
+    }
     if (!mounted || session != _session) return;
     setState(() {
       _loading = false;
@@ -2588,7 +2875,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   Future<bool> _tryPlay(String url, int session,
-      {Duration? seekTo}) async {
+      {Duration? seekTo, bool firstAttempt = true}) async {
     final old = _controller;
     final lower = url.toLowerCase();
     final controller = _p.isFile
@@ -2617,14 +2904,21 @@ class _PlayerPageState extends State<PlayerPage>
       unawaited(old.dispose().catchError((_) {}));
     }
     try {
+      // مهلة البدء: أطول شوية على جهاز قديم في أول محاولة (تحميل
+      // MP4 تدريجي بطيء)، وأقصر للبدائل عشان الفشل يبان بسرعة.
+      final initSeconds =
+          startTimeoutSeconds(live: _p.isLive, first: firstAttempt);
       await controller
           .initialize()
-          .timeout(Duration(seconds: _p.isLive ? 10 : 30));
+          .timeout(Duration(seconds: initSeconds));
       if (!mounted || session != _session) {
         unawaited(controller.dispose().catchError((_) {}));
         return false;
       }
-      if (controller.value.hasError) return false;
+      if (controller.value.hasError) {
+        _lastPlayError = controller.value.errorDescription;
+        return false;
+      }
       await controller.setLooping(false);
       await controller.setPlaybackSpeed(_speed);
       // استئناف الأفلام والحلقات من مكان ما وقف.
@@ -2647,7 +2941,8 @@ class _PlayerPageState extends State<PlayerPage>
       _bufferingSince = null;
       _stableSince = DateTime.now();
       return true;
-    } catch (_) {
+    } catch (e) {
+      _lastPlayError = e.toString();
       if (identical(_controller, controller)) _controller = null;
       unawaited(controller.dispose().catchError((_) {}));
       return false;
@@ -2676,7 +2971,13 @@ class _PlayerPageState extends State<PlayerPage>
   /// تجهيز القناة اللي بعدها/قبلها: تسخين DNS/TLS بجلب أول البث
   /// وقفله فورًا، فالتبديل يبدأ أسرع من غير ما ناخد خط بث تاني.
   void _prefetchNeighbors(int session) {
-    if (!AppSettings.instance.fastZap || !_hasQueue || !_p.isLive) return;
+    // التسخين المسبق بيقف على الأجهزة القديمة/الضعيفة مهما كان الإعداد.
+    if (legacyDeviceActive ||
+        !AppSettings.instance.fastZap ||
+        !_hasQueue ||
+        !_p.isLive) {
+      return;
+    }
     final targets = <Playable>{
       _queue[(_index + 1) % _queue.length],
       _queue[(_index - 1 + _queue.length) % _queue.length],
@@ -2772,7 +3073,8 @@ class _PlayerPageState extends State<PlayerPage>
         !_userPaused &&
         c.value.isBuffering &&
         _bufferingSince != null &&
-        DateTime.now().difference(_bufferingSince!).inSeconds >= 12) {
+        DateTime.now().difference(_bufferingSince!).inSeconds >=
+            stallSeconds()) {
       _bufferingSince = null;
       _scheduleReconnect();
     }
@@ -2903,15 +3205,60 @@ class _PlayerPageState extends State<PlayerPage>
       return 'الرابط ده وهمي تجريبي (example.com) ومش رابط بث حقيقي.\nحط رابط قناتك الحقيقي من اشتراكك مكان الرابط الوهمي في ملف M3U.';
     }
     final lower = url.toLowerCase();
+    final raw = (_lastPlayError ?? '').toLowerCase();
+    final codecProblem = raw.contains('codec') ||
+        raw.contains('decoder') ||
+        raw.contains('mediacodec') ||
+        raw.contains('format') ||
+        raw.contains('unsupported') ||
+        raw.contains('hevc') ||
+        raw.contains('h265') ||
+        raw.contains('av01') ||
+        raw.contains('av1');
+    final isMp4 = lower.contains('.mp4') || lower.contains('.m4v');
+    if (isMp4 || codecProblem) {
+      final hevcNote = DeviceProfile.current.hevc
+          ? ''
+          : '\nجهازك مش بيدعم HEVC/H.265، فأي ملف بالكودك ده مش هيشتغل عليه مهما كانت صيغته MP4.';
+      return 'الملف ما اشتغلش على الجهاز ده. MP4 دي حاوية بس، واللي بيفرق الكودك اللي جواها: الأجهزة القديمة بتشتغل كويس مع H.264 + صوت AAC وبجودة 720p أو أقل، وبتتعب مع HEVC/H.265 وAV1 و10-bit و4K.$hevcNote\nجرّب نسخة أخف (720p H.264/AAC) أو بث HLS بجودة أقل، أو دوس «مشغل الجهاز» تحت.';
+    }
     for (final ext in const ['.avi', '.mkv', '.mov', '.flac', '.wmv']) {
       if (lower.contains(ext)) {
-        return 'الصيغة دي (${ext.substring(1).toUpperCase()}) ممكن ما تكونش مدعومة على جهازك.\nجرّب نسخة MP4 أو بث HLS، أو شغّلها على جهاز تاني.';
+        return 'الصيغة دي (${ext.substring(1).toUpperCase()}) ممكن ما تكونش مدعومة على جهازك، وجربنا نسخة MP4 بنفس الاسم لو موجودة.\nجرّب نسخة MP4 ‏(H.264/AAC) أو بث HLS، أو دوس «مشغل الجهاز» تحت.';
       }
     }
     if (_p.isLive) {
-      return 'البث ما اشتغلش دلوقتي بعد كذا محاولة. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني أو انقل لقناة تانية.';
+      return 'البث ما اشتغلش دلوقتي بعد كذا محاولة، وجربنا أخف جودة متاحة لو البث فيه مستويات. اتأكد إن اشتراكك لسه ساري وإن النت واصل، وبعدين حاول تاني أو انقل لقناة تانية.';
     }
     return 'الملف ما اشتغلش دلوقتي. ممكن الصيغة مش مدعومة على الجهاز أو الرابط واقف. حاول تاني أو جرّب صيغة تانية.';
+  }
+
+  /// فتح الملف/الرابط بمشغل الجهاز نفسه (حل أخير للأجهزة القديمة
+  /// اللي مشغلها الرسمي بيدعم كودك معين أحسن من المشغل الداخلي).
+  Future<void> _openExternalPlayer() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final target = _p.isFile ? _p.filePath : _p.url;
+    if (target.isEmpty) return;
+    final lower = target.toLowerCase();
+    final mime = lower.contains('.mp4') || lower.contains('.m4v')
+        ? 'video/mp4'
+        : lower.contains('.mkv')
+            ? 'video/x-matroska'
+            : lower.contains('.m3u8')
+                ? 'application/vnd.apple.mpegurl'
+                : lower.contains('.mp3')
+                    ? 'audio/mpeg'
+                    : 'video/*';
+    var ok = false;
+    try {
+      ok = await _kOpenFileChannel.invokeMethod<bool>('openExternal',
+              <String, String>{'uri': target, 'mime': mime}) ??
+          false;
+    } catch (_) {}
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('ما لقيناش مشغل تاني على الجهاز يفتح الملف ده')));
+    }
   }
 
   void _onTick() {
@@ -3329,22 +3676,28 @@ class _PlayerPageState extends State<PlayerPage>
                       const SizedBox(height: 12),
                       Text(_error!, textAlign: TextAlign.center),
                       const SizedBox(height: 16),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 10,
+                        runSpacing: 10,
                         children: [
                           FilledButton.icon(
                             onPressed: () => _start(_p.url, manual: true),
                             icon: const Icon(Icons.refresh),
                             label: const Text('حاول تاني'),
                           ),
-                          if (_hasQueue) ...[
-                            const SizedBox(width: 10),
+                          if (!kIsWeb && Platform.isAndroid)
+                            FilledButton.tonalIcon(
+                              onPressed: _openExternalPlayer,
+                              icon: const Icon(Icons.open_in_new),
+                              label: const Text('مشغل الجهاز'),
+                            ),
+                          if (_hasQueue)
                             FilledButton.tonalIcon(
                               onPressed: () => _switchChannel(1),
                               icon: const Icon(Icons.skip_next),
                               label: const Text('القناة اللي بعدها'),
                             ),
-                          ],
                         ],
                       ),
                     ],
@@ -3813,7 +4166,7 @@ class _PlayerPageState extends State<PlayerPage>
                                             width: 44,
                                             height: 34,
                                             fit: BoxFit.contain,
-                                            cacheWidth: 120,
+                                            cacheWidth: legacyCacheWidth(120),
                                             errorBuilder: (_, __, ___) =>
                                                 const Icon(Icons.live_tv,
                                                     color: Colors.white38),
@@ -6381,7 +6734,7 @@ Widget _posterImage(String url, IconData fallback) {
   return Image.network(
     url,
     fit: BoxFit.cover,
-    cacheWidth: 240,
+    cacheWidth: legacyCacheWidth(240),
     filterQuality: FilterQuality.low,
     errorBuilder: (_, __, ___) => Container(
       color: const Color(0xFF1E293B),
@@ -8668,6 +9021,22 @@ class _SettingsPageState extends State<SettingsPage> {
                     if (!kIsWeb)
                       _infoRow(Icons.memory, 'أنوية المعالج',
                           '${Platform.numberOfProcessors}'),
+                    if (!kIsWeb && Platform.isAndroid)
+                      _infoRow(
+                          Icons.phone_android,
+                          'إصدار أندرويد والرام',
+                          DeviceProfile.current.sdkInt == 0
+                              ? 'غير معروف • الحد الأدنى أندرويد 5.0'
+                              : 'أندرويد ${DeviceProfile.current.release} (API ${DeviceProfile.current.sdkInt})'
+                                  '${DeviceProfile.current.totalMemMb > 0 ? ' • رام ${(DeviceProfile.current.totalMemMb / 1024).toStringAsFixed(1)} جيجا' : ''}'
+                                  '${DeviceProfile.current.lowRam ? ' • جهاز رام قليلة' : ''}'),
+                    if (!kIsWeb && Platform.isAndroid)
+                      _infoRow(
+                          Icons.movie_filter,
+                          'كودكات الجهاز',
+                          'H.264 ${DeviceProfile.current.h264 ? '✅' : '❌'} • '
+                              'HEVC/H.265 ${DeviceProfile.current.hevc ? '✅' : '❌'} • '
+                              'AAC ${DeviceProfile.current.aac ? '✅' : '❌'}'),
                     _infoRow(Icons.play_circle_fill, 'محرك التشغيل الشغال',
                         _engineName),
                     _infoRow(Icons.movie, 'الصيغ المدعومة', _formatsText),
@@ -8699,13 +9068,34 @@ class _SettingsPageState extends State<SettingsPage> {
                         '$_profile${_kidsOn ? ' • وضع الأطفال شغال 🧒' : ''}'),
                   ]),
                   // ----- المشغل -----
-                  _section('المشغل والبث ▶️', [
+                  _section('تشغيل الفيديو والاستريم واللايف ▶️📡', [
                     _switchRow('الشاشة تفضل منورة',
                         'ما تطفيش طول ما القناة أو الفيلم شغال',
                         _set.keepScreenOn, (v) => _set.keepScreenOn = v),
-                    _switchRow('تبديل قنوات سريع ⚡',
-                        'يجهّز القناة اللي بعدها وقبلها في الخلفية',
+                    _switchRow('التسخين المسبق وتبديل قنوات سريع ⚡',
+                        'يجهّز القناة اللي بعدها وقبلها في الخلفية (بيقف لوحده على الجهاز الضعيف)',
                         _set.fastZap, (v) => _set.fastZap = v),
+                    _choiceRow(
+                        'وضع الأجهزة القديمة/الضعيفة 📱',
+                        const [
+                          ('auto', 'تلقائي حسب الجهاز'),
+                          ('on', 'شغال دايمًا'),
+                          ('off', 'مقفول'),
+                        ],
+                        _set.legacyMode, (v) {
+                      _set.legacyMode = v;
+                      applyLegacyImageCache(clear: true);
+                    }),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        legacyDeviceActive
+                            ? 'الوضع شغال دلوقتي: أقل جودة HLS من الأول، تسخين القنوات واقف، كاش صور أصغر، وبدائل MP4 أخف عند الفشل. الحد الأدنى أندرويد 5.0.'
+                            : 'الوضع مقفول دلوقتي. الحد الأدنى للبرنامج أندرويد 5.0، وMP4 بيشتغل أحسن على القديم بكودك H.264/AAC وجودة 720p أو أقل.',
+                        style: const TextStyle(
+                            color: Colors.white54, height: 1.5),
+                      ),
+                    ),
                     _switchRow('آخر قناة ترجع عند الفتح',
                         'يفتح آخر قناة كنت عليها لوحده أول ما البرنامج يفتح',
                         _set.resumeLastChannel,
@@ -8721,14 +9111,35 @@ class _SettingsPageState extends State<SettingsPage> {
                         '${_set.reconnectAttempts}',
                         (v) => _set.reconnectAttempts = v.round()),
                     _choiceRow(
-                        'صيغة البث المفضلة',
+                        'الصيغة المفضلة للفيديو واللايف',
                         const [
                           ('auto', 'تلقائي'),
+                          ('mp4', 'MP4 (أنسب للقديم)'),
                           ('m3u8', 'M3U8 ‏(HLS)'),
                           ('ts', 'TS'),
                         ],
                         _set.streamFormat,
                         (v) => _set.streamFormat = v),
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        'MP4 بكودك H.264 وصوت AAC هو الأنسب للأجهزة القديمة. اختيارك هنا بيخلي البرنامج يجرّب الصيغة دي الأول وباقي الصيغ احتياطي لو فشلت.',
+                        style: TextStyle(color: Colors.white54, height: 1.5),
+                      ),
+                    ),
+                    _choiceRow(
+                        'حجم البفر ومهلة البدء',
+                        const [
+                          ('small', 'صغير (بدء/فشل سريع)'),
+                          ('auto', 'تلقائي'),
+                          ('large', 'كبير (صبر أطول)'),
+                        ],
+                        _set.bufferMode,
+                        (v) => _set.bufferMode = v),
+                    _switchRow('ملء الشاشة التلقائي ⛶',
+                        'المشغل يفتح ملء الشاشة وعرضي على طول',
+                        _set.autoFullscreen,
+                        (v) => _set.autoFullscreen = v),
                     _choiceRow(
                         'الجودة الافتراضية',
                         const [
