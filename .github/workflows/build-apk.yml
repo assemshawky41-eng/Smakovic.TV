@@ -51,7 +51,14 @@ jobs:
                   s = p.read_text()
                   s = re.sub(r'compileSdk\s*=?\s*(flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', s)
                   s = re.sub(r'targetSdk\s*=?\s*(flutter\.targetSdkVersion|\d+)', 'targetSdk = 35', s)
+                  # الحد الأدنى أندرويد 5.0 (API 21): أقل حد آمن مع
+                  # Flutter 3.27.4 والمكتبات الحالية، وبيشمل أجهزة
+                  # قديمة 32-bit (armeabi-v7a) في نفس الـAPK.
+                  s, n_min = re.subn(r'minSdk\s*=?\s*(flutter\.minSdkVersion|\d+)', 'minSdk = 21', s)
+                  assert n_min == 1, "minSdk not found in gradle file"
+                  assert 'minSdk = 21' in s
                   p.write_text(s)
+                  print("minSdk = 21 (Android 5.0+) OK")
                   break
           m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
           if m.exists():
@@ -63,7 +70,37 @@ jobs:
                   s = s.replace('<application', '<uses-feature android:name="android.software.leanback" android:required="false"/>\n    <application', 1)
               if 'usesCleartextTraffic' not in s:
                   s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+              # شاشة اللمس مش شرط: يشتغل على بوكسات تلفزيون قديمة.
+              for feat in ('android.hardware.touchscreen',
+                           'android.hardware.faketouch'):
+                  if feat not in s:
+                      s = s.replace('<application',
+                          '<uses-feature android:name="%s" android:required="false"/>\n    <application' % feat, 1)
+              # FileProvider عشان زرار «مشغل الجهاز» يفتح ملف محلي
+              # في مشغل خارجي من غير FileUriExposedException.
+              if 'androidx.core.content.FileProvider' not in s:
+                  provider = ('        <provider\n'
+                      '            android:name="androidx.core.content.FileProvider"\n'
+                      '            android:authorities="${applicationId}.fileprovider"\n'
+                      '            android:exported="false"\n'
+                      '            android:grantUriPermissions="true">\n'
+                      '            <meta-data\n'
+                      '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+                      '                android:resource="@xml/file_paths" />\n'
+                      '        </provider>\n')
+                  s = s.replace('</application>', provider + '    </application>', 1)
               m.write_text(s)
+              xml_dir = pathlib.Path("android/app/src/main/res/xml")
+              xml_dir.mkdir(parents=True, exist_ok=True)
+              (xml_dir / "file_paths.xml").write_text(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<paths>\n'
+                  '    <external-path name="external" path="." />\n'
+                  '    <files-path name="files" path="." />\n'
+                  '    <cache-path name="cache" path="." />\n'
+                  '    <external-files-path name="extfiles" path="." />\n'
+                  '    <external-cache-path name="extcache" path="." />\n'
+                  '</paths>\n')
           # فتح ملفات M3U/M3U8 من مدير الملفات: intent filters
           # للامتدادات وأنواع mime بتاعتها، من file/content/http/https.
           if m.exists():
@@ -140,11 +177,15 @@ jobs:
                   break
           kotlin = r"""package __PKG__
 
+          import android.app.ActivityManager
+          import android.content.Context
           import android.content.Intent
+          import android.media.MediaCodecList
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.provider.OpenableColumns
+          import androidx.core.content.FileProvider
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
@@ -168,7 +209,13 @@ jobs:
                       "smakovic_tv/open_file"
                   )
                   channel?.setMethodCallHandler { call, result ->
-                      if (call.method == "getInitialIntent") {
+                      if (call.method == "getDeviceInfo") {
+                          result.success(deviceInfo())
+                      } else if (call.method == "openExternal") {
+                          val uri = call.argument<String>("uri") ?: ""
+                          val mime = call.argument<String>("mime") ?: "video/*"
+                          result.success(openExternal(uri, mime))
+                      } else if (call.method == "getInitialIntent") {
                           val pending = initialIntent
                           initialIntent = null
                           if (pending == null) {
@@ -189,6 +236,78 @@ jobs:
                       prepare(intent) { data ->
                           channel?.invokeMethod("onOpenFile", data)
                       }
+                  }
+              }
+
+              // بيانات الجهاز لوضع الأجهزة القديمة: إصدار أندرويد،
+              // الرام، ودعم كودكات H.264/HEVC/AAC فعليًا.
+              private fun deviceInfo(): Map<String, Any?> {
+                  var totalMemMb = 0L
+                  var lowRam = false
+                  try {
+                      val am = getSystemService(Context.ACTIVITY_SERVICE)
+                          as ActivityManager
+                      val info = ActivityManager.MemoryInfo()
+                      am.getMemoryInfo(info)
+                      totalMemMb = info.totalMem / (1024L * 1024L)
+                      lowRam = am.isLowRamDevice
+                  } catch (e: Exception) {
+                  }
+                  var h264 = false
+                  var hevc = false
+                  var aac = false
+                  try {
+                      val codecs = MediaCodecList(
+                          MediaCodecList.REGULAR_CODECS).codecInfos
+                      for (codec in codecs) {
+                          if (codec.isEncoder) continue
+                          for (type in codec.supportedTypes) {
+                              when (type.lowercase()) {
+                                  "video/avc" -> h264 = true
+                                  "video/hevc" -> hevc = true
+                                  "audio/mp4a-latm" -> aac = true
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      h264 = true
+                      aac = true
+                  }
+                  return mapOf(
+                      "sdkInt" to Build.VERSION.SDK_INT,
+                      "release" to (Build.VERSION.RELEASE ?: ""),
+                      "model" to (Build.MODEL ?: ""),
+                      "totalMemMb" to totalMemMb,
+                      "lowRam" to lowRam,
+                      "cores" to Runtime.getRuntime().availableProcessors(),
+                      "h264" to h264,
+                      "hevc" to hevc,
+                      "aac" to aac
+                  )
+              }
+
+              // فتح ملف/رابط بمشغل الجهاز نفسه كحل أخير.
+              private fun openExternal(target: String, mime: String): Boolean {
+                  if (target.isBlank()) return false
+                  return try {
+                      val uri = if (target.startsWith("http://") ||
+                          target.startsWith("https://") ||
+                          target.startsWith("content://")
+                      ) {
+                          Uri.parse(target)
+                      } else {
+                          val file = File(target.removePrefix("file://"))
+                          FileProvider.getUriForFile(
+                              this, packageName + ".fileprovider", file)
+                      }
+                      val intent = Intent(Intent.ACTION_VIEW).apply {
+                          setDataAndType(uri, mime)
+                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      }
+                      startActivity(Intent.createChooser(intent, "Smakovic TV"))
+                      true
+                  } catch (e: Exception) {
+                      false
                   }
               }
 
