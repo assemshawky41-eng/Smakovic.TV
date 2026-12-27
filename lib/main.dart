@@ -30,7 +30,13 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.5.0+14';
+const String kAppVersion = '1.5.1+15';
+
+/// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
+/// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
+/// سواء عند أول فتح (cold) أو وهو شغال (warm).
+const MethodChannel _kOpenFileChannel =
+    MethodChannel('smakovic_tv/open_file');
 
 /// إعدادات البرنامج كلها، محفوظة على الجهاز وبتتطبق فعلًا في
 /// المشغل والشاشات. أي تغيير بيبعت إشعار عشان الشاشات المفتوحة تتحدث.
@@ -1331,9 +1337,18 @@ class _HomePageState extends State<HomePage> {
   String? _userM3uName;
   int _m3uListsCount = 0;
 
+  // فتح ملف M3U/M3U8 من مدير الملفات.
+  bool _handlingOpenedFile = false;
+  Map<dynamic, dynamic>? _pendingOpenedFile;
+  String _lastOpenedFileKey = '';
+  DateTime _lastOpenedFileAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   @override
   void initState() {
     super.initState();
+    if (!kIsWeb && Platform.isAndroid) {
+      _kOpenFileChannel.setMethodCallHandler(_onOpenFileCall);
+    }
     _loadFavorites();
     _loadUserM3u();
     _loadCachedChannels();
@@ -1343,6 +1358,7 @@ class _HomePageState extends State<HomePage> {
         _refreshChannels(manual: false);
       }
       _maybeResumeLastChannel();
+      _checkInitialOpenedFile();
     });
     _autoRefreshTimer = Timer.periodic(
       _kAutoRefreshEvery,
@@ -1393,6 +1409,9 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    if (!kIsWeb && Platform.isAndroid) {
+      _kOpenFileChannel.setMethodCallHandler(null);
+    }
     _autoRefreshTimer?.cancel();
     _search.dispose();
     super.dispose();
@@ -1594,6 +1613,316 @@ class _HomePageState extends State<HomePage> {
       });
     }
     return out;
+  }
+
+
+  /// البرنامج اتفتح من ملف M3U/M3U8 في مدير الملفات (cold start).
+  Future<void> _checkInitialOpenedFile() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      final raw = await _kOpenFileChannel
+          .invokeMethod<dynamic>('getInitialIntent');
+      if (raw is Map && mounted) {
+        await _handleOpenedFile(Map<dynamic, dynamic>.from(raw));
+      }
+    } catch (_) {}
+  }
+
+  /// ملف اتفتح والبرنامج شغال أصلًا (warm start / onNewIntent).
+  Future<dynamic> _onOpenFileCall(MethodCall call) async {
+    if (call.method == 'onOpenFile' && call.arguments is Map) {
+      await _handleOpenedFile(
+          Map<dynamic, dynamic>.from(call.arguments as Map));
+    }
+    return null;
+  }
+
+  String _openedListName(String rawName, String uri) {
+    var name = rawName.trim();
+    if (name.isEmpty) name = _nameFromUrl(uri);
+    try {
+      name = Uri.decodeComponent(name);
+    } catch (_) {}
+    name = name.split('/').last.split('\\').last.trim();
+    name = name.replaceAll(
+        RegExp(r'\.(m3u8|m3u)$', caseSensitive: false), '');
+    if (name.isEmpty || name == '.' || name == '..') {
+      name = 'قائمة من ملف';
+    }
+    return name;
+  }
+
+  /// حفظ القائمة المستوردة كقائمة جديدة باسم الملف وتفعيلها على طول.
+  Future<M3uListEntry> _saveOpenedM3uList(
+      M3uFetchResult fetched, String name, String sourceUrl) async {
+    final lists = await loadM3uLists();
+    final taken = lists.map((e) => e.name).toSet();
+    var unique = name;
+    var n = 2;
+    while (taken.contains(unique)) {
+      unique = '$name (${n++})';
+    }
+    final entry = M3uListEntry(
+      id: _newEntryId(),
+      name: unique,
+      source: fetched.source,
+      atMs: DateTime.now().millisecondsSinceEpoch,
+      epgUrl: fetched.epgUrl,
+      sourceUrl: sourceUrl,
+      count: fetched.count,
+      pendingTempPath: fetched.tempPath,
+    );
+    await saveM3uLists(<M3uListEntry>[...lists, entry], entry.id);
+    return entry;
+  }
+
+  Future<void> _showOpenedList(M3uListEntry entry, int count) async {
+    await _loadUserM3u();
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() {
+      _category = kCatMyList;
+      _query = '';
+      _search.clear();
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+          content:
+              Text('اتفتحت واتحفظت ${entry.name} ✅ $count قناة/محتوى')),
+    );
+  }
+
+  /// بث مباشر واحد: يسأله يشغّله على طول ولا يضيفه كقناة محفوظة.
+  Future<String?> _askDirectStream(String name) {
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('بث مباشر M3U8 📡'),
+        content: Text(
+            '«$name» ده بث قناة واحدة مش قائمة قنوات.\nتحب تشغّله على طول ولا تضيفه كقناة محفوظة في قوائمك؟'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('إلغاء'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'add'),
+            icon: const Icon(Icons.playlist_add),
+            label: const Text('ضيفها كقناة'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'play'),
+            icon: const Icon(Icons.play_arrow),
+            label: const Text('شغّل على طول'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _playOpenedStream(String name, String url) {
+    if (!mounted || url.isEmpty) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          playable: Playable(
+            name: name,
+            url: url,
+            subtitle: 'بث M3U8 مباشر 📡',
+            isLive: true,
+            group: 'M3U8 📡',
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// استيراد ملف/رابط M3U أو M3U8 جاي من بره البرنامج: قائمة
+  /// القنوات بتتحفظ جديدة باسم الملف وتتفتح على طول، والبث
+  /// المباشر الواحد بيسأل تشغيل ولا إضافة.
+  Future<void> _handleOpenedFile(Map<dynamic, dynamic> data,
+      {bool fromPending = false}) async {
+    final uri = (data['uri'] ?? '').toString().trim();
+    final localPath = (data['localPath'] ?? '').toString().trim();
+    final rawName = (data['name'] ?? '').toString().trim();
+    if (uri.isEmpty && localPath.isEmpty) return;
+    final key = '$uri|$localPath|$rawName';
+    final now = DateTime.now();
+    if (!fromPending &&
+        key == _lastOpenedFileKey &&
+        now.difference(_lastOpenedFileAt).inSeconds < 5) {
+      return;
+    }
+    _lastOpenedFileKey = key;
+    _lastOpenedFileAt = now;
+    if (_handlingOpenedFile) {
+      _pendingOpenedFile = data;
+      return;
+    }
+    _handlingOpenedFile = true;
+    final name = _openedListName(rawName, uri);
+    final fileLabel = rawName.isNotEmpty ? rawName : '$name.m3u';
+    final progress = ValueNotifier<String>('بيقرا $fileLabel…');
+    final cancelToken = PlaylistCancelToken();
+    var lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
+    void onProgress(int bytes, int channels) {
+      final t = DateTime.now();
+      if (t.difference(lastProgressAt).inMilliseconds < 250) return;
+      lastProgressAt = t;
+      final mb = bytes > 0
+          ? ' • ${(bytes / (1024 * 1024)).toStringAsFixed(1)} ميجا'
+          : '';
+      progress.value = 'بيستورد $fileLabel… لقينا $channels قناة$mb';
+    }
+
+    var dialogOpen = false;
+    void closeProgress() {
+      if (dialogOpen && mounted) {
+        dialogOpen = false;
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+    }
+
+    try {
+      if (!mounted) return;
+      dialogOpen = true;
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+          title: const Text('فتح ملف M3U/M3U8 📂'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const LinearProgressIndicator(),
+              const SizedBox(height: 12),
+              ValueListenableBuilder<String>(
+                valueListenable: progress,
+                builder: (_, value, __) => Text(value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                cancelToken.cancel();
+                progress.value = 'بيتلغي الاستيراد…';
+              },
+              child: const Text('إلغاء الاستيراد'),
+            ),
+          ],
+          ),
+        ),
+      );
+      final isHttp = uri.startsWith('http://') || uri.startsWith('https://');
+      if (isHttp && localPath.isEmpty) {
+        final fetched = await fetchM3uFromUrl(
+          uri,
+          preferredName: name,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+        );
+        closeProgress();
+        if (!mounted) return;
+        if (fetched.source.contains('📡')) {
+          // بث M3U8 مباشر واحد.
+          final choice = await _askDirectStream(name);
+          if (!mounted) return;
+          if (choice == 'play') {
+            try {
+              final temp = File(fetched.tempPath);
+              if (await temp.exists()) await temp.delete();
+            } catch (_) {}
+            _playOpenedStream(name, uri);
+          } else if (choice == 'add') {
+            final entry = await _saveOpenedM3uList(fetched, name, uri);
+            await _showOpenedList(entry, fetched.count);
+          }
+          return;
+        }
+        final entry = await _saveOpenedM3uList(fetched, name, uri);
+        await _showOpenedList(entry, fetched.count);
+        return;
+      }
+      if (localPath.isEmpty) {
+        throw const PlaylistFetchException(
+            'ما قدرناش نوصل للملف ده. جرّب تفتحه تاني من مدير الملفات، أو ضيفه من جوه البرنامج من «قوائم M3U/M3U8».');
+      }
+      var bytes = 0;
+      final lines = File(localPath)
+          .openRead()
+          .map((chunk) {
+            bytes += chunk.length;
+            return chunk;
+          })
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter());
+      final fetched = await parseM3uLinesToTemp(
+        lines,
+        source: 'ملف $fileLabel',
+        onProgress: onProgress,
+        bytesSoFar: () => bytes,
+        cancelToken: cancelToken,
+      );
+      closeProgress();
+      if (!mounted) return;
+      if (fetched.isHlsStream) {
+        final choice = await _askDirectStream(name);
+        if (!mounted) return;
+        if (choice == 'play') {
+          _playOpenedStream(name, localPath);
+        } else if (choice == 'add') {
+          // نسخة دائمة جوه البرنامج عشان القناة تفضل شغالة.
+          final docs = await getApplicationDocumentsDirectory();
+          final dir = Directory('${docs.path}/smakovic_tv_m3u');
+          if (!await dir.exists()) await dir.create(recursive: true);
+          final dest = File(
+              '${dir.path}/opened_${DateTime.now().microsecondsSinceEpoch}.m3u8');
+          await File(localPath).openRead().pipe(dest.openWrite());
+          final single = await writeChannelsToTemp(
+            <Channel>[
+              Channel(name, 'M3U8 📡', '', dest.path, null, true),
+            ],
+            source: 'ملف $fileLabel',
+          );
+          final entry = await _saveOpenedM3uList(single, name, '');
+          await _showOpenedList(entry, single.count);
+        }
+        return;
+      }
+      final entry = await _saveOpenedM3uList(fetched, name, '');
+      await _showOpenedList(entry, fetched.count);
+    } on PlaylistFetchException catch (e) {
+      closeProgress();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message)),
+        );
+      }
+    } catch (_) {
+      closeProgress();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text(
+                  'ما قدرناش نقرا الملف ده. اتأكد إنه ملف M3U/M3U8 وحاول تاني.')),
+        );
+      }
+    } finally {
+      closeProgress();
+      Future<void>.delayed(const Duration(milliseconds: 600), progress.dispose);
+      _handlingOpenedFile = false;
+      final pending = _pendingOpenedFile;
+      _pendingOpenedFile = null;
+      if (pending != null && mounted) {
+        // ملف تاني اتفتح أثناء الاستيراد: نعالجه بعده على طول.
+        unawaited(_handleOpenedFile(pending, fromPending: true));
+      }
+    }
   }
 
   Future<void> _loadUserM3u() async {
