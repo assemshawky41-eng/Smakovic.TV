@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.6.3+20';
+const String kAppVersion = '1.6.9+26';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -1976,6 +1976,8 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _search = TextEditingController();
   Timer? _searchDebounce;
   Timer? _signalRefresh;
+  Map<String, List<XtreamItem>>? _folderGroupsCache;
+  List<XtreamItem>? _folderGroupsFor;
   // كاش النتائج: البحث والفرز والأقسام ما يتعادوش مع كل إعادة بناء
   // (ده كان بيعلّق الشاشة مع قوائم M3U الضخمة).
   List<Channel>? _allCache;
@@ -7022,7 +7024,8 @@ class XtreamClient {
         .replace(queryParameters: params);
   }
 
-  Future<String> _getBody(Uri uri) async {
+  Future<String> _getBody(Uri uri,
+      {void Function(int bytes, int? total)? onProgress}) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
     try {
@@ -7034,11 +7037,20 @@ class XtreamClient {
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
-      // مهلة خمول بس: الرد مهما كبر يكمل طول ما البيانات بتوصل.
-      return await response
+      // مهلة خمول بس: الرد مهما كبر يكمل طول ما البيانات بتوصل،
+      // والتقدم بيتبعت أول بأول عشان مؤشر التحميل يبقى حقيقي.
+      final total =
+          response.contentLength > 0 ? response.contentLength : null;
+      final buf = StringBuffer();
+      var bytes = 0;
+      await for (final chunk in response
           .timeout(const Duration(seconds: 120))
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .join();
+          .transform(const Utf8Decoder(allowMalformed: true))) {
+        buf.write(chunk);
+        bytes += chunk.length;
+        onProgress?.call(bytes, total);
+      }
+      return buf.toString();
     } finally {
       client.close(force: true);
     }
@@ -7064,13 +7076,14 @@ class XtreamClient {
     throw const FormatException('bad auth response');
   }
 
-  Future<List<XtreamCategory>> categories(String type) async {
+  Future<List<XtreamCategory>> categories(String type,
+      {void Function(int bytes, int? total)? onProgress}) async {
     final action = type == 'live'
         ? 'get_live_categories'
         : type == 'movie'
             ? 'get_vod_categories'
             : 'get_series_categories';
-    final body = await _getBody(_apiUri(action));
+    final body = await _getBody(_apiUri(action), onProgress: onProgress);
     final maps = await compute(_parseXtreamCategories, body);
     return maps
         .map((m) => XtreamCategory(
@@ -7078,13 +7091,14 @@ class XtreamClient {
         .toList();
   }
 
-  Future<List<XtreamItem>> items(String type) async {
+  Future<List<XtreamItem>> items(String type,
+      {void Function(int bytes, int? total)? onProgress}) async {
     final action = type == 'live'
         ? 'get_live_streams'
         : type == 'movie'
             ? 'get_vod_streams'
             : 'get_series';
-    final body = await _getBody(_apiUri(action));
+    final body = await _getBody(_apiUri(action), onProgress: onProgress);
     final maps =
         await compute(_parseXtreamItems, {'body': body, 'type': type});
     return maps.map(XtreamItem.fromJson).toList();
@@ -7129,6 +7143,138 @@ class XtreamClient {
     final p = Uri.encodeComponent(creds.pass);
     final e = ext.isEmpty ? 'mp4' : ext;
     return '${creds.server}/series/$u/$p/$episodeId.$e';
+  }
+}
+
+// ---------- كاش قوائم Xtream: فتح فوري + تحديث في الخلفية ----------
+// قوائم الأفلام والمسلسلات ضخمة، فبتتحفظ مضغوطة على الجهاز وبتتفتح
+// فورًا من الكاش، والتحديث من السيرفر بيحصل في الخلفية من غير ما
+// الشاشة تقف على دوران فاضي. اسم الملف بصمة من السيرفر والمستخدم
+// بس، من غير كلمة سر.
+String _catalogCacheKey(XtreamCreds creds, String type) {
+  final raw = '${creds.server}|${creds.user}|$type';
+  var h = 0x811c9dc5;
+  for (final c in raw.codeUnits) {
+    h = ((h ^ c) * 0x01000193) & 0xffffffff;
+  }
+  return '${h.toRadixString(16)}_$type';
+}
+
+typedef CatalogData = (List<XtreamCategory>, List<XtreamItem>, int);
+final Map<String, CatalogData> _catalogMemCache = <String, CatalogData>{};
+final Map<String, Future<CatalogData>> _catalogInflight =
+    <String, Future<CatalogData>>{};
+
+Map<String, dynamic> _decodeCatalogCache(String text) {
+  try {
+    final d = jsonDecode(text);
+    if (d is Map<String, dynamic>) return d;
+  } catch (_) {}
+  return <String, dynamic>{};
+}
+
+Future<File> _catalogCacheFile(String key) async {
+  final docs = await getApplicationDocumentsDirectory();
+  final dir = Directory('${docs.path}/smakovic_tv_catalog');
+  if (!await dir.exists()) await dir.create(recursive: true);
+  return File('${dir.path}/catalog_$key.json.gz');
+}
+
+/// الكاش المحفوظ (ذاكرة ثم قرص) أو null لو مفيش.
+Future<CatalogData?> loadXtreamCatalogCached(
+    XtreamClient client, String type) async {
+  final key = _catalogCacheKey(client.creds, type);
+  final mem = _catalogMemCache[key];
+  if (mem != null) return mem;
+  try {
+    final file = await _catalogCacheFile(key);
+    if (!await file.exists()) return null;
+    final text = await file
+        .openRead()
+        .transform(gzip.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join();
+    final d = await compute(_decodeCatalogCache, text);
+    final cats = <XtreamCategory>[
+      for (final e in (d['cats'] as List? ?? const []))
+        if (e is Map)
+          XtreamCategory((e['id'] ?? '').toString(),
+              (e['name'] ?? '').toString()),
+    ];
+    final items = <XtreamItem>[
+      for (final e in (d['items'] as List? ?? const []))
+        if (e is Map<String, dynamic>)
+          XtreamItem.fromJson(e)
+        else if (e is Map)
+          XtreamItem.fromJson(e.cast<String, dynamic>()),
+    ];
+    if (items.isEmpty) return null;
+    final data = (cats, items, (d['atMs'] as num?)?.toInt() ?? 0);
+    _catalogMemCache[key] = data;
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<void> _saveXtreamCatalogCache(
+    String key, List<XtreamCategory> cats, List<XtreamItem> items) async {
+  try {
+    final file = await _catalogCacheFile(key);
+    final text = jsonEncode(<String, dynamic>{
+      'atMs': DateTime.now().millisecondsSinceEpoch,
+      'cats': [
+        for (final c in cats) {'id': c.id, 'name': c.name}
+      ],
+      'items': [for (final e in items) e.toJson()],
+    });
+    final sink = file.openWrite();
+    final gz = gzip.encoder.startChunkedConversion(sink);
+    gz.add(utf8.encode(text));
+    gz.close();
+    await sink.done;
+  } catch (_) {}
+}
+
+/// جلب القائمة من السيرفر (طلب واحد مشترك لو اتطلبت مرتين)،
+/// وحفظها في الكاش. التقدم بالبايت أثناء التنزيل.
+Future<CatalogData> fetchXtreamCatalog(XtreamClient client, String type,
+    {void Function(int bytes, int? total)? onProgress}) {
+  final key = _catalogCacheKey(client.creds, type);
+  return _catalogInflight.putIfAbsent(key, () async {
+    try {
+      final results = await Future.wait<dynamic>([
+        client.categories(type),
+        client.items(type, onProgress: onProgress),
+      ]);
+      final cats = results[0] as List<XtreamCategory>;
+      final items = results[1] as List<XtreamItem>;
+      final data =
+          (cats, items, DateTime.now().millisecondsSinceEpoch);
+      _catalogMemCache[key] = data;
+      unawaited(_saveXtreamCatalogCache(key, cats, items));
+      return data;
+    } finally {
+      _catalogInflight.remove(key);
+    }
+  });
+}
+
+final Set<String> _catalogPrefetchDone = <String>{};
+
+/// تحميل مسبق صامت للأفلام والمسلسلات في الخلفية بعد فتح IPTV،
+/// واحدة ورا التانية، لو الكاش مش موجود أو عدى عليه ٦ ساعات.
+Future<void> prefetchXtreamCatalogs(XtreamClient client) async {
+  for (final type in const ['live', 'movie', 'series']) {
+    final key = _catalogCacheKey(client.creds, type);
+    if (!_catalogPrefetchDone.add(key)) continue;
+    try {
+      final cached = await loadXtreamCatalogCached(client, type);
+      final ageMs =
+          DateTime.now().millisecondsSinceEpoch - (cached?.$3 ?? 0);
+      if (cached != null && ageMs < 6 * 60 * 60 * 1000) continue;
+      await fetchXtreamCatalog(client, type);
+    } catch (_) {}
   }
 }
 
@@ -7228,6 +7374,13 @@ class _IptvPageState extends State<IptvPage> {
       _m3uActiveId = m3uActiveId ?? '';
       _loadingCreds = false;
     });
+    // الأفلام والمسلسلات يتحمّلوا في الخلفية من بدري، ففتحهم بعد
+    // كده يبقى فوري من الكاش.
+    final creds = _creds;
+    if (creds != null) {
+      unawaited(Future<void>.delayed(const Duration(seconds: 3),
+          () => prefetchXtreamCatalogs(XtreamClient(creds))));
+    }
   }
 
   void _openLogin({XtreamAccount? editing}) {
@@ -8291,6 +8444,10 @@ class _CatalogSection extends StatefulWidget {
 
 class _CatalogSectionState extends State<_CatalogSection> {
   bool _loading = true;
+  bool _refreshing = false;
+  String _progressText = '';
+  double? _progressValue;
+  int _lastProgressMs = 0;
   String? _error;
   List<XtreamCategory> _cats = <XtreamCategory>[];
   List<XtreamItem> _items = <XtreamItem>[];
@@ -8334,76 +8491,124 @@ class _CatalogSectionState extends State<_CatalogSection> {
     super.dispose();
   }
 
-  Future<void> _load() async {
+  /// تطبيق قائمة (من الكاش أو السيرفر) مع محتوى M3U في نفس الشاشة.
+  Future<void> _applyCatalog(List<XtreamCategory> xtCats,
+      List<XtreamItem> xtItems, List<XtreamItem> favs) async {
+    var cats = xtCats;
+    var items = xtItems;
+    final (m3uCats, m3uItems) = await loadM3uCatalog(widget.type);
+    cats = <XtreamCategory>[...cats, ...m3uCats];
+    items = <XtreamItem>[...items, ...m3uItems];
+    final catNames = <String, String>{
+      for (final c in cats)
+        c.id: c.name.replaceFirst(RegExp(r'^📂\s*'), ''),
+    };
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].groupName.isEmpty) {
+        items[i] =
+            items[i].withGroup(catNames[items[i].categoryId] ?? 'قنوات');
+      }
+      if (i % 8000 == 7999) {
+        await Future<void>.delayed(Duration.zero);
+        if (!mounted) return;
+      }
+    }
+    if (!mounted) return;
+    if (widget.kidsOn) {
+      final kidCatIds =
+          cats.where((c) => _isKidsText(c.name)).map((c) => c.id).toSet();
+      cats = cats.where((c) => kidCatIds.contains(c.id)).toList();
+      items = items
+          .where((e) =>
+              kidCatIds.contains(e.categoryId) || _isKidsText(e.name))
+          .toList();
+    }
+    _searchIndex = List<String>.filled(items.length, '');
+    _visibleCache = null;
+    unawaited(_buildSearchIndex(items));
     setState(() {
-      _loading = true;
+      _cats = cats;
+      _items = items;
+      _favKeys = favs.map((e) => e.favKey).toSet();
+      _loading = false;
+      if (_catId.isNotEmpty && !cats.any((c) => c.id == _catId)) {
+        _catId = '';
+      }
+    });
+  }
+
+  void _onDownloadProgress(int bytes, int? total) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastProgressMs < 250) return;
+    _lastProgressMs = now;
+    if (!mounted) return;
+    final mb = (bytes / 1048576).toStringAsFixed(1);
+    setState(() {
+      _progressValue =
+          (total != null && total > 0) ? (bytes / total).clamp(0, 1) : null;
+      _progressText = total != null && total > 0
+          ? 'بيجيب القائمة من اشتراكك… $mb من ${(total / 1048576).toStringAsFixed(1)} ميجا'
+          : 'بيجيب القائمة من اشتراكك… وصل $mb ميجا';
+    });
+  }
+
+  Future<void> _load() async {
+    final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
+    // الكاش أولًا: الشاشة تفتح فورًا، والتحديث يكمل في الخلفية.
+    if (_items.isEmpty) {
+      final cached =
+          await loadXtreamCatalogCached(widget.client, widget.type);
+      if (cached != null && mounted) {
+        await _applyCatalog(cached.$1, cached.$2, favs);
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _refreshing = true;
       _error = null;
+      _progressText = 'بيجيب القائمة من اشتراكك…';
+      _progressValue = null;
+      if (_items.isEmpty) _loading = true;
     });
     try {
-      final favs = await _loadStoredItems(_favPrefsKey(widget.profile));
-      var cats = <XtreamCategory>[];
-      var items = <XtreamItem>[];
-      Object? xtError;
-      try {
-        final results = await Future.wait<dynamic>([
-          widget.client.categories(widget.type),
-          widget.client.items(widget.type),
-        ]);
-        cats = results[0] as List<XtreamCategory>;
-        items = results[1] as List<XtreamItem>;
-      } catch (e) {
-        xtError = e;
-      }
-      // محتوى M3U بيظهر في نفس الشاشة زي Xtream بالظبط.
-      final (m3uCats, m3uItems) = await loadM3uCatalog(widget.type);
-      cats = <XtreamCategory>[...cats, ...m3uCats];
-      items = <XtreamItem>[...items, ...m3uItems];
-      final catNames = <String, String>{
-        for (final c in cats)
-          c.id: c.name.replaceFirst(RegExp(r'^📂\s*'), ''),
-      };
-      // تعبئة اسم المجموعة في نفس القائمة من غير نسخ كل العناصر.
-      for (var i = 0; i < items.length; i++) {
-        if (items[i].groupName.isEmpty) {
-          items[i] =
-              items[i].withGroup(catNames[items[i].categoryId] ?? 'قنوات');
-        }
-        if (i % 8000 == 7999) {
-          await Future<void>.delayed(Duration.zero);
-          if (!mounted) return;
-        }
-      }
-      if (items.isEmpty && xtError != null) throw xtError;
+      final fresh = await fetchXtreamCatalog(widget.client, widget.type,
+          onProgress: _onDownloadProgress);
       if (!mounted) return;
-      if (widget.kidsOn) {
-        final kidCatIds =
-            cats.where((c) => _isKidsText(c.name)).map((c) => c.id).toSet();
-        cats = cats.where((c) => kidCatIds.contains(c.id)).toList();
-        items = items
-            .where((e) =>
-                kidCatIds.contains(e.categoryId) || _isKidsText(e.name))
-            .toList();
+      if (fresh.$2.isEmpty && _items.isEmpty) {
+        // مفيش Xtream، يمكن M3U بس هو اللي شغال.
+        await _applyCatalog(fresh.$1, fresh.$2, favs);
+      } else if (fresh.$2.isNotEmpty) {
+        await _applyCatalog(fresh.$1, fresh.$2, favs);
       }
-      // فهرس البحث بيتبني على دفعات في الخلفية عشان ما يجمّدش
-      // الواجهة مع قوائم ضخمة؛ البحث شغال قبل ما يكمل (fallback).
-      _searchIndex = List<String>.filled(items.length, '');
-      _visibleCache = null;
-      unawaited(_buildSearchIndex(items));
-      setState(() {
-        _cats = cats;
-        _items = items;
-        _favKeys = favs.map((e) => e.favKey).toSet();
-        _loading = false;
-        if (_catId.isNotEmpty && !cats.any((c) => c.id == _catId)) {
-          _catId = '';
-        }
-      });
+      if (mounted) {
+        setState(() {
+          _refreshing = false;
+          _loading = false;
+        });
+      }
     } catch (_) {
       if (!mounted) return;
+      // لو الكاش معروض، الخطأ ما يخفيش القائمة.
+      if (_items.isNotEmpty) {
+        setState(() => _refreshing = false);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'التحديث من السيرفر ما وصلش، شغالين بآخر قائمة محفوظة')));
+        return;
+      }
+      // آخر محاولة: محتوى M3U لوحده.
+      try {
+        await _applyCatalog(
+            <XtreamCategory>[], <XtreamItem>[], favs);
+      } catch (_) {}
+      if (!mounted) return;
       setState(() {
+        _refreshing = false;
         _loading = false;
-        _error =
-            'القائمة ما وصلتش من السيرفر. اتأكد من النت وبيانات الاشتراك وحاول تاني.';
+        if (_items.isEmpty) {
+          _error =
+              'القائمة ما وصلتش من السيرفر. اتأكد من النت وبيانات الاشتراك وحاول تاني.';
+        }
       });
     }
   }
@@ -8422,7 +8627,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
   List<XtreamItem> get _visible {
     final q = _query.trim().toLowerCase();
     final key =
-        '$_catId|$q|${_items.length}|$_sortBySignal|${_sortBySignal ? SignalChecker.revision.value : 0}';
+        '$_catId|$q|${identityHashCode(_items)}|${_items.length}|$_sortBySignal|${_sortBySignal ? SignalChecker.revision.value : 0}';
     final cached = _visibleCache;
     if (cached != null && _visibleKey == key) return cached;
     final out = <XtreamItem>[];
@@ -8660,10 +8865,16 @@ class _CatalogSectionState extends State<_CatalogSection> {
   /// يفتح ويقفل، وقنواته تحته بمؤشر الإشارة. Slivers افتراضية
   /// فالقوائم الضخمة ما تعلّقش، والفحص للظاهر بس.
   Widget _foldersView(List<XtreamItem> visible, _Screen screen) {
-    final groups = <String, List<XtreamItem>>{};
-    for (final item in visible) {
-      final name = item.groupName.isEmpty ? 'قنوات' : item.groupName;
-      groups.putIfAbsent(name, () => <XtreamItem>[]).add(item);
+    // التجميع بيتحسب مرة واحدة لنفس القائمة، مش مع كل إعادة رسم.
+    var groups = _folderGroupsCache;
+    if (groups == null || !identical(_folderGroupsFor, visible)) {
+      groups = <String, List<XtreamItem>>{};
+      for (final item in visible) {
+        final name = item.groupName.isEmpty ? 'قنوات' : item.groupName;
+        groups.putIfAbsent(name, () => <XtreamItem>[]).add(item);
+      }
+      _folderGroupsCache = groups;
+      _folderGroupsFor = visible;
     }
     final names = groups.keys.toList();
     final forceOpen = _query.trim().isNotEmpty || _catId.isNotEmpty;
@@ -8798,7 +9009,7 @@ class _CatalogSectionState extends State<_CatalogSection> {
               IconButton(
                 tooltip: 'تحديث من السيرفر',
                 icon: const Icon(Icons.refresh),
-                onPressed: _loading ? null : _load,
+                onPressed: _refreshing ? null : _load,
               ),
               if (isLive)
                 IconButton(
@@ -8851,16 +9062,44 @@ class _CatalogSectionState extends State<_CatalogSection> {
               },
             ),
           ),
+        if (_refreshing && !_loading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                LinearProgressIndicator(value: _progressValue),
+                const SizedBox(height: 4),
+                Text(
+                    _progressText.isEmpty
+                        ? 'بيحدّث القائمة في الخلفية…'
+                        : 'بيحدّث في الخلفية… $_progressText',
+                    style: const TextStyle(
+                        color: Colors.white54, fontSize: 12)),
+              ],
+            ),
+          ),
         Expanded(
           child: _loading
-              ? const Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      CircularProgressIndicator(),
-                      SizedBox(height: 14),
-                      Text('بيجيب القائمة من اشتراكك…'),
-                    ],
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 40),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        LinearProgressIndicator(value: _progressValue),
+                        const SizedBox(height: 14),
+                        Text(
+                            _progressText.isEmpty
+                                ? 'بيجيب القائمة من اشتراكك…'
+                                : _progressText,
+                            textAlign: TextAlign.center),
+                        const SizedBox(height: 6),
+                        const Text(
+                            'أول مرة بس، بعد كده هتفتح فورًا من الكاش',
+                            style: TextStyle(color: Colors.white54)),
+                      ],
+                    ),
                   ),
                 )
               : _error != null
