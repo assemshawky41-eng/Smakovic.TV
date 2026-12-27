@@ -1,7 +1,7 @@
 name: smakovic_tv
 description: Smakovic TV - legal free Arabic channels with official live streams.
 publish_to: 'none'
-version: 1.5.0+14
+version: 1.5.1+15
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
