@@ -30,7 +30,7 @@ const Map<String, String> _kStreamHeaders = <String, String>{
 };
 
 
-const String kAppVersion = '1.6.0+17';
+const String kAppVersion = '1.6.1+18';
 
 /// قناة فتح ملفات M3U/M3U8 من مدير ملفات أندرويد (من غير مكتبات):
 /// MainActivity بيبعت الملف/الرابط اللي اتفتح بيه البرنامج،
@@ -63,6 +63,7 @@ class AppSettings {
   bool tvMode = false;
   bool resumeLastChannel = false;
   bool fastZap = true;
+  bool signalCheck = true; // مؤشر إشارة القنوات 📶
   String legacyMode = 'auto'; // auto | on | off (أجهزة قديمة/ضعيفة)
 
   Future<void> load() async {
@@ -89,6 +90,7 @@ class AppSettings {
       tvMode = prefs.getBool('set_tv_mode') ?? false;
       resumeLastChannel = prefs.getBool('set_resume_last') ?? false;
       fastZap = prefs.getBool('set_fast_zap') ?? true;
+      signalCheck = prefs.getBool('set_signal_check') ?? true;
       legacyMode = prefs.getString('set_legacy_mode') ?? 'auto';
     } catch (_) {}
   }
@@ -128,6 +130,7 @@ class AppSettings {
       await prefs.setBool('set_tv_mode', tvMode);
       await prefs.setBool('set_resume_last', resumeLastChannel);
       await prefs.setBool('set_fast_zap', fastZap);
+      await prefs.setBool('set_signal_check', signalCheck);
       await prefs.setString('set_legacy_mode', legacyMode);
     } catch (_) {}
   }
@@ -151,6 +154,7 @@ class AppSettings {
     tvMode = false;
     resumeLastChannel = false;
     fastZap = true;
+    signalCheck = true;
     legacyMode = 'auto';
     await save();
   }
@@ -248,19 +252,302 @@ int legacyCacheWidth(int normal) =>
 /// على النت الضعيف والأجهزة القديمة وملفات MP4 التدريجية.
 int startTimeoutSeconds({required bool live, required bool first}) {
   final mode = AppSettings.instance.bufferMode;
-  if (!first) return mode == 'large' ? 20 : 14;
-  if (mode == 'small') return live ? 7 : 20;
-  if (mode == 'large') return live ? 20 : 60;
-  if (live) return legacyDeviceActive ? 14 : 10;
-  return legacyDeviceActive ? 45 : 30;
+  // مهلات قصيرة: القناة اللي ما بدأتش بسرعة غالبًا صيغتها/سيرفرها
+  // بطيء، فنجرب البديلة على طول بدل الانتظار الطويل قدام شاشة سودا.
+  if (!first) return mode == 'large' ? 10 : 6;
+  if (mode == 'small') return live ? 5 : 15;
+  if (mode == 'large') return live ? 15 : 45;
+  if (live) return legacyDeviceActive ? 9 : 6;
+  return legacyDeviceActive ? 35 : 25;
 }
 
 /// ثواني التعليق (Buffering) قبل إعادة الاتصال التلقائية.
 int stallSeconds() {
   final mode = AppSettings.instance.bufferMode;
-  if (mode == 'small') return 8;
-  if (mode == 'large') return 25;
-  return legacyDeviceActive ? 18 : 12;
+  if (mode == 'small') return 7;
+  if (mode == 'large') return 20;
+  return legacyDeviceActive ? 14 : 10;
+}
+
+
+// ---------- مؤشر إشارة القنوات 📶 ----------
+// زي شرطات شبكة الهاتف: أخضر سريعة، أصفر بطيئة، أحمر مش شغالة،
+// رمادي لسه ما اتفحصتش. الفحص خفيف: HEAD الأول، ولو السيرفر رفضه
+// طلب صغير بأول بايتات ويتقفل فورًا، وبعدد متوازي محدود، وللظاهر
+// على الشاشة بس، فمش بيحجز خطوط بث عند مقدم الاشتراك.
+const int kSignalUnknown = 0;
+const int kSignalFast = 1;
+const int kSignalSlow = 2;
+const int kSignalDead = 3;
+
+/// تصنيف نتيجة الفحص من كود الرد وزمن الاستجابة (منطق نقي للاختبار).
+int signalStatusFor({required int statusCode, required int ms}) {
+  final ok = (statusCode >= 200 && statusCode < 400) || statusCode == 416;
+  if (!ok) return kSignalDead;
+  return ms <= 1500 ? kSignalFast : kSignalSlow;
+}
+
+/// ترتيب الحالة للفرز: الأسرع الأول والمش شغالة آخر حاجة.
+int signalRank(int status) => switch (status) {
+      kSignalFast => 0,
+      kSignalSlow => 1,
+      kSignalUnknown => 2,
+      _ => 3,
+    };
+
+class ChannelSignal {
+  final int status;
+  final int ms;
+  final DateTime at;
+  const ChannelSignal(this.status, this.ms, this.at);
+}
+
+class SignalChecker {
+  static final SignalChecker instance = SignalChecker._();
+  SignalChecker._();
+  static final ValueNotifier<int> revision = ValueNotifier<int>(0);
+
+  final Map<String, ChannelSignal> _cache = <String, ChannelSignal>{};
+  final List<(String, Map<String, String>)> _queue =
+      <(String, Map<String, String>)>[];
+  final Set<String> _queued = <String>{};
+  final Set<String> _active = <String>{};
+
+  int get pendingCount => _queue.length + _active.length;
+  int get _maxParallel => legacyDeviceActive ? 2 : 3;
+
+  ChannelSignal? info(String url) => _cache[url];
+  bool isChecking(String url) => _queued.contains(url) || _active.contains(url);
+
+  bool _fresh(ChannelSignal info) {
+    final age = DateTime.now().difference(info.at);
+    return info.status == kSignalDead
+        ? age < const Duration(minutes: 3)
+        : age < const Duration(minutes: 10);
+  }
+
+  void schedule(String url, Map<String, String> headers,
+      {bool force = false}) {
+    if (!AppSettings.instance.signalCheck && !force) return;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return;
+    }
+    final cached = _cache[url];
+    if (!force && cached != null && _fresh(cached)) return;
+    if (_queued.contains(url) || _active.contains(url)) return;
+    _queue.add((url, headers));
+    _queued.add(url);
+    _pump();
+  }
+
+  /// فحص الكل (اختياري من الإعدادات): بيتحط في نفس الطابور المحدود
+  /// التوازي، فمهما كبرت القائمة الضغط على السيرفر ثابت ومحدود.
+  int checkAll(Iterable<(String, Map<String, String>)> targets) {
+    var queued = 0;
+    for (final t in targets) {
+      final before = _queue.length;
+      schedule(t.$1, t.$2, force: true);
+      if (_queue.length > before) queued++;
+    }
+    revision.value++;
+    return queued;
+  }
+
+  void clear() {
+    _cache.clear();
+    _queue.clear();
+    _queued.clear();
+    revision.value++;
+  }
+
+  /// نتيجة تشغيل حقيقية من المشغل: أدق من أي فحص.
+  void mark(String url, int status, int ms) {
+    if (url.isEmpty) return;
+    _cache[url] = ChannelSignal(status, ms, DateTime.now());
+    revision.value++;
+  }
+
+  void _pump() {
+    while (_active.length < _maxParallel && _queue.isNotEmpty) {
+      final (url, headers) = _queue.removeAt(0);
+      _queued.remove(url);
+      _active.add(url);
+      unawaited(_probe(url, headers).whenComplete(() {
+        _active.remove(url);
+        revision.value++;
+        _pump();
+      }));
+    }
+  }
+
+  Future<void> _probe(String url, Map<String, String> headers) async {
+    final sw = Stopwatch()..start();
+    var status = kSignalDead;
+    // HEAD الأول: ما بيفتحش بث ولا يحجز خط عند مقدم الاشتراك.
+    status = await _probeOnce(url, headers, head: true);
+    if (status == kSignalDead) {
+      // سيرفرات كتير بترفض HEAD والبث شغال، فطلب صغير بأول
+      // بايتات ويتقفل فورًا أول ما يوصل رد.
+      status = await _probeOnce(url, headers, head: false);
+    }
+    sw.stop();
+    _cache[url] = ChannelSignal(status, sw.elapsedMilliseconds, DateTime.now());
+  }
+
+  Future<int> _probeOnce(String url, Map<String, String> headers,
+      {required bool head}) async {
+    final sw = Stopwatch()..start();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4);
+    try {
+      final uri = Uri.parse(url);
+      final req = head ? await client.headUrl(uri) : await client.getUrl(uri);
+      req.followRedirects = true;
+      req.maxRedirects = 5;
+      req.headers.set(HttpHeaders.userAgentHeader,
+          _kStreamHeaders['User-Agent']!);
+      req.headers.set(HttpHeaders.acceptHeader, '*/*');
+      if (!head) req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1023');
+      headers.forEach((k, v) {
+        try {
+          req.headers.set(k, v);
+        } catch (_) {}
+      });
+      final resp = await req.close().timeout(const Duration(seconds: 5));
+      final code = resp.statusCode;
+      if (!head && code >= 200 && code < 400) {
+        // أول بايتات بس وبعدين نقفل: إثبات إن البث بيرد فعلًا
+        // من غير ما نفضل ماسكين خط البث.
+        try {
+          await resp.first.timeout(const Duration(seconds: 3));
+        } catch (_) {}
+      } else {
+        unawaited(resp.drain<void>().catchError((_) {}));
+      }
+      sw.stop();
+      return signalStatusFor(statusCode: code, ms: sw.elapsedMilliseconds);
+    } catch (_) {
+      return kSignalDead;
+    } finally {
+      client.close(force: true);
+    }
+  }
+}
+
+/// شرطات إشارة بروفيشنال: ٤ شرطات ملونة + زمن الاستجابة مكتوب.
+class SignalBars extends StatefulWidget {
+  final String url;
+  final Map<String, String> headers;
+  final bool compact;
+  const SignalBars({
+    super.key,
+    required this.url,
+    this.headers = const <String, String>{},
+    this.compact = false,
+  });
+  @override
+  State<SignalBars> createState() => _SignalBarsState();
+}
+
+class _SignalBarsState extends State<SignalBars> {
+  @override
+  void initState() {
+    super.initState();
+    _schedule();
+  }
+
+  @override
+  void didUpdateWidget(SignalBars old) {
+    super.didUpdateWidget(old);
+    if (old.url != widget.url) _schedule();
+  }
+
+  void _schedule() {
+    // الظاهر على الشاشة بس هو اللي بيتبني، فالفحص على قد الظاهر.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) SignalChecker.instance.schedule(widget.url, widget.headers);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.url.isEmpty || !AppSettings.instance.signalCheck) {
+      return const SizedBox.shrink();
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: SignalChecker.revision,
+      builder: (context, _, __) {
+        final info = SignalChecker.instance.info(widget.url);
+        final status = info?.status ?? kSignalUnknown;
+        final checking = SignalChecker.instance.isChecking(widget.url);
+        final (color, filled, label) = switch (status) {
+          kSignalFast => (
+              const Color(0xFF22C55E),
+              4,
+              'سريعة • ${info!.ms}ms'
+            ),
+          kSignalSlow => (
+              const Color(0xFFF59E0B),
+              2,
+              'بطيئة • ${(info!.ms / 1000).toStringAsFixed(1)}ث'
+            ),
+          kSignalDead => (const Color(0xFFEF4444), 1, 'مش شغالة'),
+          _ => (
+              Colors.white38,
+              0,
+              checking ? 'بيفحص…' : 'لسه ما اتفحصتش'
+            ),
+        };
+        return Semantics(
+          label: 'حالة القناة: $label',
+          child: Tooltip(
+            message: 'حالة القناة: $label',
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: color.withValues(alpha: 0.65)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  for (var i = 0; i < 4; i++) ...[
+                    Container(
+                      width: 3.5,
+                      height: 5.0 + i * 3,
+                      decoration: BoxDecoration(
+                        color: i < filled
+                            ? color
+                            : Colors.white.withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(1.5),
+                      ),
+                    ),
+                    if (i < 3) const SizedBox(width: 2),
+                  ],
+                  const SizedBox(width: 6),
+                  Text(
+                    widget.compact && status == kSignalFast
+                        ? '${info!.ms}ms'
+                        : label,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// عدد أعمدة الشبكة بعد إعداد حجم الكروت.
@@ -1443,6 +1730,7 @@ const String kCatReligion = 'دينية وقرآن';
 const List<String> kCategories = [
   'الكل',
   'شغالة الآن ▶️',
+  'إشارة قوية 📶',
   'المفضلة ⭐',
   kCatMyList,
   kCatEgypt,
@@ -1625,6 +1913,7 @@ class _HomePageState extends State<HomePage> {
   Set<String> _favorites = <String>{};
   final TextEditingController _search = TextEditingController();
   Timer? _searchDebounce;
+  Timer? _signalRefresh;
   // كاش النتائج: البحث والفرز والأقسام ما يتعادوش مع كل إعادة بناء
   // (ده كان بيعلّق الشاشة مع قوائم M3U الضخمة).
   List<Channel>? _allCache;
@@ -1661,6 +1950,7 @@ class _HomePageState extends State<HomePage> {
     if (!kIsWeb && Platform.isAndroid) {
       _kOpenFileChannel.setMethodCallHandler(_onOpenFileCall);
     }
+    SignalChecker.revision.addListener(_onSignalChanged);
     _loadFavorites();
     _loadUserM3u();
     _loadCachedChannels();
@@ -1719,8 +2009,18 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
   }
 
+  void _onSignalChanged() {
+    if (_category != 'إشارة قوية 📶') return;
+    _signalRefresh?.cancel();
+    _signalRefresh = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) setState(() {});
+    });
+  }
+
   @override
   void dispose() {
+    SignalChecker.revision.removeListener(_onSignalChanged);
+    _signalRefresh?.cancel();
     if (!kIsWeb && Platform.isAndroid) {
       _kOpenFileChannel.setMethodCallHandler(null);
     }
@@ -1748,6 +2048,7 @@ class _HomePageState extends State<HomePage> {
         .where((c) =>
             c == 'الكل' ||
             c == 'شغالة الآن ▶️' ||
+            c == 'إشارة قوية 📶' ||
             c == 'المفضلة ⭐' ||
             c == kCatMyList ||
             present.contains(c))
@@ -1916,12 +2217,17 @@ class _HomePageState extends State<HomePage> {
 
   List<Channel> get _visible {
     final key =
-        '$_category|${_query.trim()}|$_favVersion|${_channels.length}|${_userChannels.length}|${identityHashCode(_channels)}|${identityHashCode(_userChannels)}';
+        '$_category|${_query.trim()}|$_favVersion|${_channels.length}|${_userChannels.length}|${identityHashCode(_channels)}|${identityHashCode(_userChannels)}|${_category == 'إشارة قوية 📶' ? SignalChecker.revision.value : 0}';
     final cached = _visibleCache;
     if (cached != null && _visibleKey == key) return cached;
     Iterable<Channel> list = _allChannels;
     if (_category == 'شغالة الآن ▶️') {
       list = list.where((c) => c.playable);
+    } else if (_category == 'إشارة قوية 📶') {
+      list = list.where((c) =>
+          c.playable &&
+          SignalChecker.instance.info(c.stream ?? '')?.status ==
+              kSignalFast);
     } else if (_category == 'المفضلة ⭐') {
       list = list.where((c) => _favorites.contains(c.favKey));
     } else if (_category == kCatMyList) {
@@ -1936,7 +2242,13 @@ class _HomePageState extends State<HomePage> {
     }
     final out = list.toList();
     // قائمة M3U بترتيبها الأصلي في الملف زي برامج IPTV، من غير فرز.
-    if (_category != kCatMyList) {
+    if (_category == 'إشارة قوية 📶') {
+      // الأسرع استجابة الأول.
+      out.sort((a, b) => (SignalChecker.instance.info(a.stream ?? '')?.ms ??
+              1 << 30)
+          .compareTo(
+              SignalChecker.instance.info(b.stream ?? '')?.ms ?? 1 << 30));
+    } else if (_category != kCatMyList) {
       out.sort((a, b) {
         if (a.playable != b.playable) return a.playable ? -1 : 1;
         return a.name.compareTo(b.name);
@@ -2438,6 +2750,10 @@ class _HomePageState extends State<HomePage> {
                     style:
                         const TextStyle(color: Colors.white60, fontSize: 12)),
                 const SizedBox(height: 6),
+                if (ch.playable) ...[
+                  SignalBars(url: ch.stream ?? '', headers: ch.headers),
+                  const SizedBox(height: 6),
+                ],
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -2792,6 +3108,8 @@ class _PlayerPageState extends State<PlayerPage>
   List<HlsVariant> _variants = <HlsVariant>[];
   String _qualityLabel = 'تلقائي (أعلى جودة)';
   bool _qualityAutoApplied = false;
+  bool _playingStarted = false;
+  final Stopwatch _startWatch = Stopwatch();
   double _speed = 1.0;
   DateTime _lastResumeSave = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastTickUi = DateTime.fromMillisecondsSinceEpoch(0);
@@ -3025,7 +3343,7 @@ class _PlayerPageState extends State<PlayerPage>
       target = alt.first;
     }
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
+      ..connectionTimeout = const Duration(seconds: 4);
     try {
       final request = await client.getUrl(Uri.parse(target));
       request.followRedirects = true;
@@ -3037,12 +3355,12 @@ class _PlayerPageState extends State<PlayerPage>
         } catch (_) {}
       });
       final response =
-          await request.close().timeout(const Duration(seconds: 15));
+          await request.close().timeout(const Duration(seconds: 5));
       if (response.statusCode != 200) return const <HlsVariant>[];
       final body = await response
           .transform(utf8.decoder)
           .join()
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 5));
       return parseHlsVariants(body, target);
     } catch (_) {
       return const <HlsVariant>[];
@@ -3066,9 +3384,14 @@ class _PlayerPageState extends State<PlayerPage>
       final picked = pref == 'highest' ? variants.first : variants.last;
       if (mounted && session == _session) {
         setState(() => _qualityLabel = picked.label);
-        final pos = _controller?.value.position;
-        await _start(picked.url,
-            seekTo: _p.isLive ? null : pos, allowAlternate: false);
+        // لو القناة بدأت خلاص ما نعيدش تشغيلها عشان الجودة: إعادة
+        // البدء دي كانت سبب تحميل تاني وبطء. المشغل التكيفي بيظبط
+        // الجودة لوحده، والاختيار اليدوي موجود في زرار الجودة.
+        if (!_playingStarted) {
+          final pos = _controller?.value.position;
+          await _start(picked.url,
+              seekTo: _p.isLive ? null : pos, allowAlternate: false);
+        }
       }
     }
   }
@@ -3091,14 +3414,33 @@ class _PlayerPageState extends State<PlayerPage>
         _error = null;
       });
     }
+    _playingStarted = false;
+    _startWatch
+      ..reset()
+      ..start();
     var candidates = _candidateUrls(url, allowAlternate: allowAlternate);
+    // لو فحص الإشارة عارف إن البديلة سريعة والأصلية بطيئة/واقعة،
+    // نبدأ بالسريعة على طول بدل ما نستنى فشل الأصلية الأول.
+    if (_p.isLive && candidates.length > 1) {
+      int rankOf(String u) =>
+          signalRank(SignalChecker.instance.info(u)?.status ?? kSignalUnknown);
+      final sorted = <String>[...candidates]
+        ..sort((a, b) => rankOf(a).compareTo(rankOf(b)));
+      if (rankOf(sorted.first) < rankOf(candidates.first)) {
+        candidates = sorted;
+      }
+    }
     // جهاز قديم + بث HLS: نبدأ بأقل جودة على طول بدل ما نشغّل
     // التقيلة الأول وبعدين نبدّل، إلا لو مختار أعلى جودة بنفسه.
     if (allowAlternate &&
         legacyDeviceActive &&
         AppSettings.instance.defaultQuality != 'highest' &&
         url.toLowerCase().contains('.m3u8')) {
-      final variants = await _fetchVariants(url);
+      // سباق قصير: لو مستويات الجودة وصلت بسرعة نبدأ بالأخف،
+      // ولو اتأخرت نبدأ بالرابط الأصلي فورًا من غير انتظار.
+      final variants = await _fetchVariants(url)
+          .timeout(const Duration(milliseconds: 900),
+              onTimeout: () => const <HlsVariant>[]);
       if (!mounted || session != _session) return;
       if (variants.length > 1) {
         _variants = variants;
@@ -3121,13 +3463,20 @@ class _PlayerPageState extends State<PlayerPage>
       if (i > 0) {
         // وقفة متدرجة بين المحاولات من غير ما نزعج المستخدم.
         await Future<void>.delayed(
-            Duration(milliseconds: i == 1 ? 250 : 1200));
+            Duration(milliseconds: i == 1 ? 150 : 600));
         if (!mounted || session != _session) return;
       }
       final ok = await _tryPlay(attempts[i], session,
           seekTo: seekTo, firstAttempt: i == 0);
       if (!mounted || session != _session) return;
       if (ok) {
+        _startWatch.stop();
+        SignalChecker.instance.mark(
+            url,
+            _startWatch.elapsedMilliseconds <= 4000
+                ? kSignalFast
+                : kSignalSlow,
+            _startWatch.elapsedMilliseconds);
         setState(() {
           _loading = false;
           _reconnecting = false;
@@ -3154,6 +3503,8 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     if (!mounted || session != _session) return;
+    SignalChecker.instance
+        .mark(url, kSignalDead, _startWatch.elapsedMilliseconds);
     setState(() {
       _loading = false;
       _buffering = false;
@@ -3226,6 +3577,7 @@ class _PlayerPageState extends State<PlayerPage>
         await controller?.seekTo(target);
       }
       await controller.play();
+      _playingStarted = true;
       _bufferingSince = null;
       _stableSince = DateTime.now();
       return true;
@@ -3416,7 +3768,7 @@ class _PlayerPageState extends State<PlayerPage>
     _hideTimer?.cancel();
     setState(() {
       _panelOpen = true;
-      _panelGroup = null; // تبدأ بالمجموعات زي الصورة
+      _panelGroup = _p.group.isEmpty ? 'قنوات' : _p.group; // فولدر القناة الحالية مفتوح
       _panelQuery = '';
       _panelSearch.clear();
       _showControls = true;
@@ -3432,8 +3784,8 @@ class _PlayerPageState extends State<PlayerPage>
   void _scrollPanelToCurrent() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_panelScroll.hasClients) return;
-      final entries = _panelEntries();
-      final pos = entries.indexWhere((e) => e.$1 == _index);
+      final rows = _panelFolderRows();
+      final pos = rows.indexWhere((r) => r.$3?.$1 == _index);
       if (pos < 0) return;
       final target = (pos * 56.0 - 160).clamp(
           0.0, _panelScroll.position.maxScrollExtent);
@@ -3476,6 +3828,29 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _panelEntriesKey = cacheKey;
     return _panelEntriesCache = out;
+  }
+
+  /// صفوف لوحة الفولدرات: كل قسم فولدر تحت اللي قبله، والفولدر
+  /// المفتوح قنواته تحته على طول. قائمة مسطحة افتراضية فالقوائم
+  /// الضخمة ما تعلّقش. (اسم الفولدر، العدد، القناة أو null للفولدر)
+  List<(String, int, (int, Playable)?)>? _panelRowsCache;
+  String _panelRowsKey = '';
+  List<(String, int, (int, Playable)?)> _panelFolderRows() {
+    final key = '$_panelGroup|${_queue.length}';
+    final cached = _panelRowsCache;
+    if (cached != null && _panelRowsKey == key) return cached;
+    final rows = <(String, int, (int, Playable)?)>[];
+    for (final (name, count) in _panelGroups()) {
+      rows.add((name, count, null));
+      if (name == _panelGroup) {
+        for (var i = 0; i < _queue.length; i++) {
+          final g = _queue[i].group.isEmpty ? 'قنوات' : _queue[i].group;
+          if (g == name) rows.add((name, count, (i, _queue[i])));
+        }
+      }
+    }
+    _panelRowsKey = key;
+    return _panelRowsCache = rows;
   }
 
   void _saveResume() {
@@ -4256,7 +4631,7 @@ class _PlayerPageState extends State<PlayerPage>
         ? mq.size.width * 0.88
         : (mq.size.width < 900 ? 400.0 : 440.0);
     final searching = _panelQuery.trim().isNotEmpty;
-    final showGroups = _panelGroup == null && !searching;
+    final showGroups = !searching; // فولدرات الأقسام تحت بعضها دايمًا
     final groups = _panelGroups();
     final entries = showGroups ? const <(int, Playable)>[] : _panelEntries();
     return AnimatedPositioned(
@@ -4353,7 +4728,7 @@ class _PlayerPageState extends State<PlayerPage>
                           _panelSearch.clear();
                         }),
                         icon: const Icon(Icons.arrow_back),
-                        label: const Text('Groups • كل المجموعات'),
+                        label: const Text('Groups • فولدرات الأقسام'),
                       ),
                     ),
                   ),
@@ -4377,113 +4752,120 @@ class _PlayerPageState extends State<PlayerPage>
                 ),
                 const SizedBox(height: 8),
                 Expanded(
-                  child: showGroups
-                      ? ListView.builder(
-                          controller: _panelScroll,
-                          itemExtent: 56,
-                          itemCount: groups.length,
-                          itemBuilder: (context, i) {
-                            final (name, count) = groups[i];
-                            final current =
-                                name == (_p.group.isEmpty ? 'قنوات' : _p.group);
-                            return ListTile(
-                              autofocus: current,
-                              selected: current,
-                              selectedTileColor: const Color(0xFF0E7490),
-                              leading: Icon(
-                                  current
-                                      ? Icons.play_arrow
-                                      : Icons.folder_outlined,
-                                  color: current
-                                      ? Colors.white
-                                      : const Color(0xFF22D3EE)),
-                              title: Text('$name - ($count)',
+                  child: Builder(builder: (context) {
+                    // فولدرات تحت بعضها، أو نتائج البحث.
+                    final rows = showGroups
+                        ? _panelFolderRows()
+                        : _panelEntries()
+                            .map((e) => ('', 0, e as (int, Playable)?))
+                            .toList();
+                    if (rows.isEmpty) {
+                      return const Center(
+                          child: Text('مفيش قنوات مطابقة',
+                              style: TextStyle(color: Colors.white60)));
+                    }
+                    return ListView.builder(
+                      controller: _panelScroll,
+                      itemExtent: 56,
+                      itemCount: rows.length,
+                      itemBuilder: (context, i) {
+                        final (groupName, count, entry) = rows[i];
+                        if (entry == null) {
+                          final open = groupName == _panelGroup;
+                          final current =
+                              groupName == (_p.group.isEmpty ? 'قنوات' : _p.group);
+                          return ListTile(
+                            selected: current,
+                            selectedTileColor: const Color(0xFF0E7490),
+                            leading: Icon(
+                                open ? Icons.folder_open : Icons.folder,
+                                color: const Color(0xFFF3D27A)),
+                            title: Text('$groupName - ($count)',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontWeight: current
+                                        ? FontWeight.w900
+                                        : FontWeight.w700)),
+                            subtitle: Text(open ? 'مفتوح • دوس يقفل' : 'دوس يفتح القنوات',
+                                style: const TextStyle(
+                                    color: Colors.white54, fontSize: 11)),
+                            trailing: Icon(
+                                open ? Icons.expand_less : Icons.expand_more,
+                                size: 22),
+                            onTap: () => setState(
+                                () => _panelGroup = open ? null : groupName),
+                          );
+                        }
+                        final (idx, item) = entry;
+                        final current = idx == _index;
+                        return ListTile(
+                          autofocus: current,
+                          selected: current,
+                          selectedTileColor: const Color(0xFF0E7490),
+                          leading: SizedBox(
+                            width: 52,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (current)
+                                  const Icon(Icons.play_arrow, size: 20),
+                                Expanded(
+                                  child: Text('${idx + 1}',
+                                      style: const TextStyle(
+                                          color: Colors.white54, fontSize: 12)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          title: Text(item.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontWeight: current
+                                      ? FontWeight.w900
+                                      : FontWeight.w600)),
+                          subtitle: searching && item.group.isNotEmpty
+                              ? Text(item.group,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontWeight: current
-                                          ? FontWeight.w900
-                                          : FontWeight.w600)),
-                              trailing:
-                                  const Icon(Icons.chevron_left, size: 20),
-                              onTap: () {
-                                setState(() => _panelGroup = name);
-                                _scrollPanelToCurrent();
-                              },
-                            );
-                          },
-                        )
-                      : entries.isEmpty
-                          ? const Center(
-                              child: Text('مفيش قنوات مطابقة',
-                                  style: TextStyle(color: Colors.white60)))
-                          : ListView.builder(
-                              controller: _panelScroll,
-                              itemExtent: 56,
-                              itemCount: entries.length,
-                              itemBuilder: (context, i) {
-                                final (idx, item) = entries[i];
-                                final current = idx == _index;
-                                return ListTile(
-                                  autofocus: current,
-                                  selected: current,
-                                  selectedTileColor: const Color(0xFF0E7490),
-                                  leading: SizedBox(
-                                    width: 52,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (current)
-                                          const Icon(Icons.play_arrow,
-                                              size: 20),
-                                        Expanded(
-                                          child: Text('${idx + 1}',
-                                              style: const TextStyle(
-                                                  color: Colors.white54,
-                                                  fontSize: 12)),
-                                        ),
-                                      ],
-                                    ),
+                                  style: const TextStyle(
+                                      color: Colors.white54, fontSize: 11))
+                              : null,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SignalBars(
+                                  url: item.url,
+                                  headers: item.headers,
+                                  compact: true),
+                              const SizedBox(width: 6),
+                              if (item.poster == null || item.poster!.isEmpty)
+                                const Icon(Icons.live_tv,
+                                    color: Colors.white38)
+                              else
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Image.network(
+                                    item.poster!,
+                                    width: 44,
+                                    height: 34,
+                                    fit: BoxFit.contain,
+                                    cacheWidth: legacyCacheWidth(120),
+                                    errorBuilder: (_, __, ___) => const Icon(
+                                        Icons.live_tv,
+                                        color: Colors.white38),
                                   ),
-                                  title: Text(item.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                          fontWeight: current
-                                              ? FontWeight.w900
-                                              : FontWeight.w600)),
-                                  subtitle: searching && item.group.isNotEmpty
-                                      ? Text(item.group,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                              color: Colors.white54,
-                                              fontSize: 11))
-                                      : null,
-                                  trailing: item.poster == null ||
-                                          item.poster!.isEmpty
-                                      ? const Icon(Icons.live_tv,
-                                          color: Colors.white38)
-                                      : ClipRRect(
-                                          borderRadius:
-                                              BorderRadius.circular(6),
-                                          child: Image.network(
-                                            item.poster!,
-                                            width: 44,
-                                            height: 34,
-                                            fit: BoxFit.contain,
-                                            cacheWidth: legacyCacheWidth(120),
-                                            errorBuilder: (_, __, ___) =>
-                                                const Icon(Icons.live_tv,
-                                                    color: Colors.white38),
-                                          ),
-                                        ),
-                                  onTap: () {
-                                    if (!current) _switchToIndex(idx);
-                                  },
-                                );
-                              },
-                            ),
+                                ),
+                            ],
+                          ),
+                          onTap: () {
+                            if (!current) _switchToIndex(idx);
+                          },
+                        );
+                      },
+                    );
+                  }),
                 ),
               ],
             ),
@@ -7367,16 +7749,32 @@ class _CatalogSectionState extends State<_CatalogSection> {
   List<String> _searchIndex = <String>[];
   List<XtreamItem>? _visibleCache;
   String _visibleKey = '';
+  bool _sortBySignal = false;
+  bool _foldersMode = true; // فولدرات الأقسام تحت بعضها
+  final Set<String> _openFolders = <String>{};
+  bool _foldersTouched = false;
+  Timer? _signalRefresh;
 
   @override
   void initState() {
     super.initState();
+    SignalChecker.revision.addListener(_onSignalChanged);
     _catId = widget.initialCategory;
     _load();
   }
 
+  void _onSignalChanged() {
+    if (!_sortBySignal) return;
+    _signalRefresh?.cancel();
+    _signalRefresh = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) setState(() {});
+    });
+  }
+
   @override
   void dispose() {
+    SignalChecker.revision.removeListener(_onSignalChanged);
+    _signalRefresh?.cancel();
     _debounce?.cancel();
     _search.dispose();
     super.dispose();
@@ -7469,7 +7867,8 @@ class _CatalogSectionState extends State<_CatalogSection> {
 
   List<XtreamItem> get _visible {
     final q = _query.trim().toLowerCase();
-    final key = '$_catId|$q|${_items.length}';
+    final key =
+        '$_catId|$q|${_items.length}|$_sortBySignal|${_sortBySignal ? SignalChecker.revision.value : 0}';
     final cached = _visibleCache;
     if (cached != null && _visibleKey == key) return cached;
     final out = <XtreamItem>[];
@@ -7483,6 +7882,17 @@ class _CatalogSectionState extends State<_CatalogSection> {
         continue;
       }
       out.add(e);
+    }
+    if (_sortBySignal && widget.type == 'live') {
+      // الأسرع إشارة الأول، والمش شغالة آخر حاجة.
+      out.sort((a, b) {
+        final ia = SignalChecker.instance.info(widget.client.streamUrl(a));
+        final ib = SignalChecker.instance.info(widget.client.streamUrl(b));
+        final r = signalRank(ia?.status ?? kSignalUnknown)
+            .compareTo(signalRank(ib?.status ?? kSignalUnknown));
+        if (r != 0) return r;
+        return (ia?.ms ?? 1 << 30).compareTo(ib?.ms ?? 1 << 30);
+      });
     }
     _visibleKey = key;
     _visibleCache = out;
@@ -7600,6 +8010,192 @@ class _CatalogSectionState extends State<_CatalogSection> {
     );
   }
 
+  Widget _catalogCard(XtreamItem item, bool isLive) {
+    final fav = _favKeys.contains(item.favKey);
+    return _FocusRing(
+      radius: 14,
+      child: Card(
+        color: kLuxSurface,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: InkWell(
+          onTap: () => _openItem(item),
+          onLongPress: isLive ? () => _showEpg(item) : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _posterImage(item.image,
+                        isLive ? Icons.live_tv : Icons.movie),
+                    Positioned(
+                      top: 2,
+                      left: 2,
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(fav ? Icons.star : Icons.star_border,
+                            color: fav
+                                ? const Color(0xFFF59E0B)
+                                : Colors.white70),
+                        onPressed: () async {
+                          final nowFav =
+                              await _toggleStoredFav(widget.profile, item);
+                          if (!mounted) return;
+                          setState(() {
+                            if (nowFav) {
+                              _favKeys.add(item.favKey);
+                            } else {
+                              _favKeys.remove(item.favKey);
+                            }
+                          });
+                        },
+                      ),
+                    ),
+                    if (isLive)
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: SignalBars(
+                          url: widget.client.streamUrl(item),
+                          headers: item.headers,
+                          compact: true,
+                        ),
+                      ),
+                    if (isLive)
+                      Positioned(
+                        bottom: 2,
+                        left: 2,
+                        child: IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'دليل البرامج',
+                          icon: const Icon(Icons.info_outline,
+                              color: Colors.white70),
+                          onPressed: () => _showEpg(item),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(item.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w700)),
+                    if (item.rating.isNotEmpty && item.rating != '0')
+                      Text('⭐ ${item.rating}',
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white54)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// فولدرات الأقسام تحت بعضها: كل قسم فولدر باسمه وعدد قنواته،
+  /// يفتح ويقفل، وقنواته تحته بمؤشر الإشارة. Slivers افتراضية
+  /// فالقوائم الضخمة ما تعلّقش، والفحص للظاهر بس.
+  Widget _foldersView(List<XtreamItem> visible, _Screen screen) {
+    final groups = <String, List<XtreamItem>>{};
+    for (final item in visible) {
+      final name = item.groupName.isEmpty ? 'قنوات' : item.groupName;
+      groups.putIfAbsent(name, () => <XtreamItem>[]).add(item);
+    }
+    final names = groups.keys.toList();
+    final forceOpen = _query.trim().isNotEmpty || _catId.isNotEmpty;
+    return CustomScrollView(
+      cacheExtent: legacyDeviceActive ? 240 : 560,
+      slivers: [
+        for (var gi = 0; gi < names.length; gi++) ...[
+          SliverToBoxAdapter(
+            child: Builder(builder: (context) {
+              final name = names[gi];
+              final items = groups[name]!;
+              final open = forceOpen ||
+                  _openFolders.contains(name) ||
+                  (!_foldersTouched && gi == 0);
+              final fast = items
+                  .where((e) =>
+                      SignalChecker.instance
+                          .info(widget.client.streamUrl(e))
+                          ?.status ==
+                      kSignalFast)
+                  .length;
+              return Padding(
+                padding: EdgeInsets.fromLTRB(
+                    screen.pad, gi == 0 ? 12 : 6, screen.pad, 6),
+                child: Card(
+                  color: kLuxSurface,
+                  margin: EdgeInsets.zero,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: BorderSide(
+                        color: open ? kGold : kLuxBorder,
+                        width: open ? 1.4 : 1),
+                  ),
+                  child: ListTile(
+                    leading: Icon(open ? Icons.folder_open : Icons.folder,
+                        color: kGoldLight, size: 30),
+                    title: Text(name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w900, fontSize: 16)),
+                    subtitle: Text(
+                        '${items.length} قناة${fast > 0 ? ' • 🟢 $fast سريعة' : ''} • ${open ? 'مفتوح' : 'دوس يفتح'}',
+                        style: const TextStyle(color: Colors.white60)),
+                    trailing: Icon(
+                        open ? Icons.expand_less : Icons.expand_more,
+                        color: kGoldLight),
+                    onTap: () => setState(() {
+                      if (!_foldersTouched) {
+                        _foldersTouched = true;
+                        if (names.isNotEmpty) _openFolders.add(names.first);
+                      }
+                      if (_openFolders.contains(name)) {
+                        _openFolders.remove(name);
+                      } else {
+                        _openFolders.add(name);
+                      }
+                    }),
+                  ),
+                ),
+              );
+            }),
+          ),
+          if (forceOpen ||
+              _openFolders.contains(names[gi]) ||
+              (!_foldersTouched && gi == 0))
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(screen.pad, 2, screen.pad, 10),
+              sliver: SliverGrid.builder(
+                gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: screen.cardMaxWidth * 0.92,
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  childAspectRatio: 0.92,
+                ),
+                itemCount: groups[names[gi]]!.length,
+                itemBuilder: (context, i) =>
+                    _catalogCard(groups[names[gi]]![i], true),
+              ),
+            ),
+        ],
+        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final visible = _visible;
@@ -7633,6 +8229,18 @@ class _CatalogSectionState extends State<_CatalogSection> {
                   ),
                 ),
               ),
+              if (isLive)
+                FilterChip(
+                  label: const Text('📁 فولدرات'),
+                  selected: _foldersMode,
+                  onSelected: (v) => setState(() => _foldersMode = v),
+                ),
+              if (isLive)
+                FilterChip(
+                  label: const Text('📶 الأسرع'),
+                  selected: _sortBySignal,
+                  onSelected: (v) => setState(() => _sortBySignal = v),
+                ),
               IconButton(
                 tooltip: 'تحديث من السيرفر',
                 icon: const Icon(Icons.refresh),
@@ -7727,125 +8335,24 @@ class _CatalogSectionState extends State<_CatalogSection> {
                           child: Text('مفيش حاجة هنا',
                               style: TextStyle(color: Colors.white60)),
                         )
-                      : GridView.builder(
-                          padding: EdgeInsets.all(screen.pad),
-                          cacheExtent: legacyDeviceActive ? 240 : 560,
-                          gridDelegate:
-                              SliverGridDelegateWithMaxCrossAxisExtent(
-                            maxCrossAxisExtent: isLive
-                                ? screen.cardMaxWidth * 0.92
-                                : screen.cardMaxWidth * 0.82,
-                            mainAxisSpacing: 12,
-                            crossAxisSpacing: 12,
-                            childAspectRatio: isLive ? 0.92 : 0.62,
-                          ),
-                          itemCount: visible.length,
-                          itemBuilder: (context, i) {
-                            final item = visible[i];
-                            final fav = _favKeys.contains(item.favKey);
-                            return _FocusRing(
-                              radius: 14,
-                              child: Card(
-                              color: kLuxSurface,
-                              clipBehavior: Clip.antiAlias,
-                              shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14)),
-                              child: InkWell(
-                                onTap: () => _openItem(item),
-                                onLongPress:
-                                    isLive ? () => _showEpg(item) : null,
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Expanded(
-                                      child: Stack(
-                                        fit: StackFit.expand,
-                                        children: [
-                                          _posterImage(
-                                            item.image,
-                                            isLive
-                                                ? Icons.live_tv
-                                                : Icons.movie,
-                                          ),
-                                          Positioned(
-                                            top: 2,
-                                            left: 2,
-                                            child: IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              icon: Icon(
-                                                fav
-                                                    ? Icons.star
-                                                    : Icons.star_border,
-                                                color: fav
-                                                    ? const Color(0xFFF59E0B)
-                                                    : Colors.white70,
-                                              ),
-                                              onPressed: () async {
-                                                final nowFav =
-                                                    await _toggleStoredFav(
-                                                        widget.profile, item);
-                                                if (!mounted) return;
-                                                setState(() {
-                                                  if (nowFav) {
-                                                    _favKeys.add(item.favKey);
-                                                  } else {
-                                                    _favKeys
-                                                        .remove(item.favKey);
-                                                  }
-                                                });
-                                              },
-                                            ),
-                                          ),
-                                          if (isLive)
-                                            Positioned(
-                                              bottom: 2,
-                                              left: 2,
-                                              child: IconButton(
-                                                visualDensity:
-                                                    VisualDensity.compact,
-                                                tooltip: 'دليل البرامج',
-                                                icon: const Icon(
-                                                    Icons.info_outline,
-                                                    color: Colors.white70),
-                                                onPressed: () =>
-                                                    _showEpg(item),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                    Padding(
-                                      padding: const EdgeInsets.all(8),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            item.name,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w700),
-                                          ),
-                                          if (item.rating.isNotEmpty &&
-                                              item.rating != '0')
-                                            Text('⭐ ${item.rating}',
-                                                style: const TextStyle(
-                                                    fontSize: 11,
-                                                    color: Colors.white54)),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                      : (isLive && _foldersMode)
+                          ? _foldersView(visible, screen)
+                          : GridView.builder(
+                              padding: EdgeInsets.all(screen.pad),
+                              cacheExtent: legacyDeviceActive ? 240 : 560,
+                              gridDelegate:
+                                  SliverGridDelegateWithMaxCrossAxisExtent(
+                                maxCrossAxisExtent: isLive
+                                    ? screen.cardMaxWidth * 0.92
+                                    : screen.cardMaxWidth * 0.82,
+                                mainAxisSpacing: 12,
+                                crossAxisSpacing: 12,
+                                childAspectRatio: isLive ? 0.92 : 0.62,
                               ),
-                              ),
-                            );
-                          },
-                        ),
+                              itemCount: visible.length,
+                              itemBuilder: (context, i) =>
+                                  _catalogCard(visible[i], isLive),
+                            ),
         ),
       ],
     );
@@ -9089,6 +9596,48 @@ class _SettingsPageState extends State<SettingsPage> {
         : 'اتحدثت: ${done.join(' • ')} ✅');
   }
 
+  Future<void> _checkAllSignals() async {
+    if (!await _confirm(
+        'فحص كل القنوات؟ 📶',
+        'هيتفحص كل قنواتك الشغالة (الأصلية وقائمة M3U وحساب Xtream الشغال) بفحص خفيف متوازي محدود. على القوائم الكبيرة هياخد وقت وهيضغط على سيرفر الاشتراك، فبلاش أثناء المشاهدة لو اشتراكك خط واحد.',
+        'افحص الكل')) {
+      return;
+    }
+    final targets = <(String, Map<String, String>)>[];
+    for (final ch in kEmbeddedChannels) {
+      if (ch.playable) targets.add((ch.stream!, ch.headers));
+    }
+    try {
+      final active = await activeM3uList();
+      if (active != null) {
+        for (final ch in await loadM3uChannels(active)) {
+          if (ch.playable && ch.kind == 'live') {
+            targets.add((ch.stream!, ch.headers));
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      XtreamAccount? account;
+      for (final a in _accounts) {
+        if (a.id == _activeAccountId) account = a;
+      }
+      if (account != null) {
+        final client = XtreamClient(account.creds);
+        for (final item in await client.items('live')) {
+          targets.add((client.streamUrl(item), item.headers));
+        }
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    if (targets.isEmpty) {
+      _snack('مفيش قنوات شغالة تتفحص لسه');
+      return;
+    }
+    final queued = SignalChecker.instance.checkAll(targets);
+    _snack('بدأ فحص $queued قناة 📶 النتيجة هتظهر على الكروت');
+  }
+
   Future<void> _resetSettings() async {
     if (!await _confirm('إعادة ضبط الإعدادات؟',
         'هترجع إعدادات المشغل والشكل للافتراضي. الحسابات والقوائم والمفضلة مش هتتمسح.', 'رجّع الافتراضي')) {
@@ -9460,6 +10009,36 @@ class _SettingsPageState extends State<SettingsPage> {
                     _switchRow('الشاشة تفضل منورة',
                         'ما تطفيش طول ما القناة أو الفيلم شغال',
                         _set.keepScreenOn, (v) => _set.keepScreenOn = v),
+                    _switchRow('مؤشر إشارة القنوات 📶',
+                        'شرطات زي شبكة الهاتف على كل قناة: أخضر سريعة، أصفر بطيئة، أحمر مش شغالة، مع زمن الاستجابة. فحص خفيف للظاهر بس.',
+                        _set.signalCheck, (v) {
+                      _set.signalCheck = v;
+                      if (!v) SignalChecker.instance.clear();
+                    }),
+                    ValueListenableBuilder<int>(
+                      valueListenable: SignalChecker.revision,
+                      builder: (context, _, __) {
+                        final pending = SignalChecker.instance.pendingCount;
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: OutlinedButton.icon(
+                            onPressed:
+                                pending > 0 ? null : _checkAllSignals,
+                            icon: const Icon(Icons.network_check),
+                            label: Text(pending > 0
+                                ? 'بيفحص القنوات… فاضل $pending'
+                                : 'فحص كل القنوات 📶'),
+                          ),
+                        );
+                      },
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        'فحص الكل اختياري: بياخد وقت على القوائم الكبيرة وبيضغط على سيرفر الاشتراك، فبلاش أثناء المشاهدة لو اشتراكك خط واحد. الفحص نفسه خفيف ومتوازي محدود وبيقفل فورًا.',
+                        style: TextStyle(color: Colors.white54, height: 1.5),
+                      ),
+                    ),
                     _switchRow('التسخين المسبق وتبديل قنوات سريع ⚡',
                         'يجهّز القناة اللي بعدها وقبلها في الخلفية (بيقف لوحده على الجهاز الضعيف)',
                         _set.fastZap, (v) => _set.fastZap = v),
